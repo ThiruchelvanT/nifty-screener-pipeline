@@ -37,7 +37,7 @@ NEON_HOST = os.getenv(
 if not db_password:
     raise ValueError("⚠️ CRITICAL: Missing NEON_PASSWORD in environment!")
 
-db_url = f"postgresql://neondb_owner:{db_password}@{NEON_HOST}:5432/neondb?sslmode=require"
+db_url = f"postgresql+psycopg2://neondb_owner:{db_password}@{NEON_HOST}:5432/neondb?sslmode=require"
 engine = create_engine(db_url, pool_pre_ping=True)
 
 IST = pytz.timezone("Asia/Kolkata")
