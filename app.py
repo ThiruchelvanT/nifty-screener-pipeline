@@ -213,7 +213,8 @@ def _parse_dq_warnings(raw: Any) -> list[dict[str, Any]]:
 def _inject_theme_css(palette: dict[str, str]) -> None:
     css = f"""
     <style>
-    :root {{
+    :root,
+    [data-testid="stAppViewContainer"] {{
         --bg: {palette["bg"]};
         --surface: {palette["surface"]};
         --surface-alt: {palette["surface_alt"]};
@@ -225,15 +226,28 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         --pos: {palette["pos"]};
         --neg: {palette["neg"]};
         --warn: {palette["warn"]};
+        --st-background-color: {palette["bg"]};
+        --st-secondary-background-color: {palette["surface"]};
+        --st-text-color: {palette["text"]};
+        --st-border-color: {palette["border"]};
+        --st-primary-color: {palette["accent"]};
+        --st-gray-background-color: {palette["surface_alt"]};
+        --st-gray-text-color: {palette["muted"]};
     }}
-    html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
-        background-color: var(--bg);
-        color: var(--text);
+    html,
+    body,
+    .stApp,
+    [data-testid="stAppViewContainer"],
+    [data-testid="stMain"] {{
+        background-color: var(--bg) !important;
+        color: var(--text) !important;
         font-variant-numeric: tabular-nums;
     }}
+    header[data-testid="stHeader"],
     [data-testid="stHeader"] {{
-        background-color: transparent;
-        height: 2rem;
+        background-color: var(--bg) !important;
+        background: var(--bg) !important;
+        height: 2.2rem;
     }}
     [data-testid="stSidebar"] {{
         display: none;
@@ -253,24 +267,19 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     [data-testid="stCaptionContainer"] p {{
         color: var(--muted) !important;
     }}
-    /* Header toolbar stays transparent with readable icons */
-    [data-testid="stHeader"] button,
-    [data-testid="stToolbar"] button {{
-        background-color: transparent !important;
-        border-color: transparent !important;
-        color: var(--muted) !important;
-    }}
-    [data-testid="stHeader"] button *,
-    [data-testid="stToolbar"] button * {{
-        color: var(--muted) !important;
-        fill: var(--muted) !important;
-    }}
-    /* All standard & segmented-control buttons */
+    /* Navbar (st.segmented_control) & standard buttons */
+    .st-key-oracle_nav,
+    .st-key-oracle_nav > div,
     [data-testid="stSegmentedControl"],
     [data-testid="stButtonGroup"],
     [data-baseweb="button-group"] {{
         background-color: transparent !important;
+        border-color: transparent !important;
     }}
+    .st-key-oracle_nav button,
+    .st-key-oracle_refresh button,
+    [data-testid="stButtonGroup"] button,
+    [data-baseweb="button-group"] button,
     button[data-testid^="stBaseButton-"],
     button[data-testid="stNumberInputStepDown"],
     button[data-testid="stNumberInputStepUp"] {{
@@ -278,12 +287,17 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         color: var(--text) !important;
         border: 1px solid var(--border) !important;
     }}
+    .st-key-oracle_nav button:hover,
+    .st-key-oracle_refresh button:hover,
+    [data-testid="stButtonGroup"] button:hover,
     button[data-testid^="stBaseButton-"]:hover,
     button[data-testid="stNumberInputStepDown"]:hover,
     button[data-testid="stNumberInputStepUp"]:hover {{
         background-color: var(--surface-alt) !important;
         border-color: var(--accent) !important;
     }}
+    .st-key-oracle_nav button *,
+    .st-key-oracle_refresh button *,
     button[data-testid^="stBaseButton-"] *,
     button[data-testid="stNumberInputStepDown"] svg,
     button[data-testid="stNumberInputStepUp"] svg {{
@@ -291,78 +305,117 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         fill: var(--text) !important;
     }}
     /* Active nav pill / primary button */
+    .st-key-oracle_nav button[aria-checked="true"],
+    .st-key-oracle_nav button[aria-pressed="true"],
+    .st-key-oracle_nav button[data-testid*="Active"],
     button[data-testid="stBaseButton-segmented_controlActive"],
     button[data-testid="stBaseButton-pillsActive"],
     button[data-testid="stBaseButton-primary"],
     [data-testid="stSegmentedControl"] button[aria-checked="true"],
-    [data-testid="stSegmentedControl"] button[aria-pressed="true"],
     [data-testid="stButtonGroup"] button[aria-checked="true"],
-    [data-testid="stButtonGroup"] button[aria-pressed="true"],
-    [data-baseweb="button-group"] button[aria-checked="true"],
-    [data-baseweb="button-group"] button[aria-pressed="true"] {{
+    [data-testid="stButtonGroup"] button[aria-pressed="true"] {{
         background-color: var(--accent) !important;
         border-color: var(--accent) !important;
         color: #FFFFFF !important;
     }}
+    .st-key-oracle_nav button[aria-checked="true"] *,
+    .st-key-oracle_nav button[aria-pressed="true"] *,
+    .st-key-oracle_nav button[data-testid*="Active"] *,
     button[data-testid="stBaseButton-segmented_controlActive"] *,
     button[data-testid="stBaseButton-pillsActive"] *,
     button[data-testid="stBaseButton-primary"] *,
     [data-testid="stSegmentedControl"] button[aria-checked="true"] *,
-    [data-testid="stSegmentedControl"] button[aria-pressed="true"] *,
     [data-testid="stButtonGroup"] button[aria-checked="true"] *,
-    [data-testid="stButtonGroup"] button[aria-pressed="true"] *,
-    [data-baseweb="button-group"] button[aria-checked="true"] *,
-    [data-baseweb="button-group"] button[aria-pressed="true"] * {{
+    [data-testid="stButtonGroup"] button[aria-pressed="true"] * {{
         color: #FFFFFF !important;
         fill: #FFFFFF !important;
     }}
-    /* Radio buttons (fixes dark unselected dots in Light mode) */
+    /* Keep Streamlit top-right toolbar transparent */
+    header[data-testid="stHeader"] button,
+    [data-testid="stToolbar"] button {{
+        background-color: transparent !important;
+        border-color: transparent !important;
+        color: var(--muted) !important;
+    }}
+    header[data-testid="stHeader"] button *,
+    [data-testid="stToolbar"] button * {{
+        color: var(--muted) !important;
+        fill: var(--muted) !important;
+    }}
+    /* Radio buttons (clean hollow ring when unselected) */
     [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child {{
         background-color: var(--surface) !important;
         border: 2px solid var(--border-strong) !important;
     }}
-    [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child > div {{
-        background-color: transparent !important;
+    [data-testid="stRadio"]
+    label[data-baseweb="radio"]
+    > div:first-child > div {{
+        background-color: var(--surface) !important;
     }}
-    [data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) > div:first-child {{
+    [data-testid="stRadio"]
+    label[data-baseweb="radio"]:has(input:checked)
+    > div:first-child {{
         background-color: var(--accent) !important;
         border-color: var(--accent) !important;
     }}
-    [data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) > div:first-child > div {{
+    [data-testid="stRadio"]
+    label[data-baseweb="radio"]:has(input:checked)
+    > div:first-child > div {{
         background-color: #FFFFFF !important;
     }}
-    /* Checkboxes (excludes st.toggle which uses role="switch") */
-    label[data-baseweb="checkbox"]:not(:has(input[role="switch"])) > span:first-of-type {{
+    /* Checkboxes (excludes st.toggle) */
+    label[data-baseweb="checkbox"]:not(:has(input[role="switch"]))
+    > span:first-of-type {{
         background-color: var(--surface) !important;
         border: 1.5px solid var(--border-strong) !important;
     }}
-    label[data-baseweb="checkbox"]:not(:has(input[role="switch"])):has(input:checked) > span:first-of-type {{
+    label[data-baseweb="checkbox"]:not(:has(input[role="switch"])):has(input:checked)
+    > span:first-of-type {{
         background-color: var(--accent) !important;
         border-color: var(--accent) !important;
     }}
-    /* Toggle switch (Light mode) */
-    label[data-baseweb="checkbox"]:has(input[role="switch"]) > div:first-of-type {{
+    /* Toggle switch */
+    label[data-baseweb="checkbox"]:has(input[role="switch"])
+    > div:first-of-type {{
         background-color: var(--border-strong) !important;
     }}
-    label[data-baseweb="checkbox"]:has(input[role="switch"]:checked) > div:first-of-type {{
+    label[data-baseweb="checkbox"]:has(input[role="switch"]:checked)
+    > div:first-of-type {{
         background-color: var(--accent) !important;
     }}
-    label[data-baseweb="checkbox"]:has(input[role="switch"]) > div:first-of-type > div {{
+    label[data-baseweb="checkbox"]:has(input[role="switch"])
+    > div:first-of-type > div {{
         background-color: #FFFFFF !important;
     }}
-    /* Selectboxes, inputs, dropdown portals & multiselect tags */
+    /* Selectboxes, text inputs, number inputs & dropdown portals */
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div > div,
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div,
+    [data-testid="stTextInput"] [data-baseweb="input"],
+    [data-testid="stTextInput"] [data-baseweb="base-input"],
+    [data-testid="stTextInput"] input,
+    [data-testid="stNumberInput"] [data-baseweb="input"],
+    [data-testid="stNumberInput"] [data-baseweb="base-input"],
+    [data-testid="stNumberInput"] input,
     [data-baseweb="select"] > div,
     [data-baseweb="input"],
     [data-baseweb="input"] > div,
-    [data-baseweb="base-input"] {{
+    [data-baseweb="base-input"],
+    [data-baseweb="base-input"] input {{
         background-color: var(--surface) !important;
-        border-color: var(--border) !important;
         color: var(--text) !important;
+        -webkit-text-fill-color: var(--text) !important;
+    }}
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+    [data-testid="stTextInput"] [data-baseweb="input"],
+    [data-testid="stNumberInput"] [data-baseweb="input"] {{
+        border: 1px solid var(--border) !important;
     }}
     [data-baseweb="select"] span,
     [data-baseweb="select"] div,
-    [data-baseweb="select"] input,
-    [data-baseweb="base-input"] input {{
+    [data-baseweb="select"] input {{
         color: var(--text) !important;
         -webkit-text-fill-color: var(--text) !important;
     }}
@@ -425,10 +478,10 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     [data-testid="stTabs"] button[role="tab"][aria-selected="true"] * {{
         color: var(--accent) !important;
     }}
-    /* Metrics, Expanders, Alerts, Code & JSON */
+    /* Metrics & Metric Delta badges */
     [data-testid="stMetric"] {{
-        background-color: var(--surface);
-        border: 1px solid var(--border);
+        background-color: var(--surface) !important;
+        border: 1px solid var(--border) !important;
         border-radius: 10px;
         padding: 14px 16px;
     }}
@@ -445,6 +498,23 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         font-weight: 600;
         font-variant-numeric: tabular-nums;
     }}
+    [data-testid="stMetricDelta"] {{
+        background-color: var(--surface-alt) !important;
+        border: 1px solid var(--border) !important;
+        border-radius: 6px !important;
+        padding: 2px 8px !important;
+        width: fit-content !important;
+        color: var(--muted) !important;
+    }}
+    [data-testid="stMetricDelta"] > div {{
+        background-color: transparent !important;
+        color: var(--muted) !important;
+    }}
+    [data-testid="stMetricDelta"] svg {{
+        fill: currentColor !important;
+        color: var(--muted) !important;
+    }}
+    /* Expanders, Alerts, Code & JSON */
     [data-testid="stExpander"],
     [data-testid="stExpander"] summary,
     [data-testid="stExpander"] details {{
@@ -613,6 +683,7 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     </style>
     """
     st.markdown(css, unsafe_allow_html=True)
+
 
 
 # ==========================================
