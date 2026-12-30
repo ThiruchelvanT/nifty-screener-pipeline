@@ -23,8 +23,7 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Lint with Ruff
-        run: ruff check oracle_core tests
+        run: ruff check oracle_core pipelines tests
 
       - name: Run unit tests
         run: pytest -v
-

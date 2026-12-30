@@ -9,6 +9,13 @@ oracle_core.egg-info/SOURCES.txt
 oracle_core.egg-info/dependency_links.txt
 oracle_core.egg-info/requires.txt
 oracle_core.egg-info/top_level.txt
+pipelines/bronze/__init__.py
+pipelines/bronze/loader.py
+pipelines/bronze/run_bronze.py
+pipelines/bronze/universe.py
+pipelines/bronze/vendors.py
+tests/test_bronze_loader.py
+tests/test_bronze_transforms.py
 tests/test_db.py
 tests/test_dq.py
 tests/test_indicators.py
