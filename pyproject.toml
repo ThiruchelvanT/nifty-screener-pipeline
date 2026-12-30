@@ -18,9 +18,15 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.8",
 ]
+bronze = [
+    "yfinance>=0.2.50",
+    "requests>=2.31",
+    "psycopg2-binary>=2.9",
+    "curl-cffi>=0.7",
+]
 
 [tool.setuptools.packages.find]
-include = ["oracle_core*"]
+include = ["oracle_core*", "pipelines*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -37,3 +43,4 @@ select = ["E", "F", "I", "W"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["oracle_core", "pipelines"]
+
