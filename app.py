@@ -54,6 +54,7 @@ THEMES: Final[dict[str, dict[str, str]]] = {
         "surface": "#131720",
         "surface_alt": "#1A202C",
         "border": "#232A36",
+        "border_strong": "#475569",
         "text": "#E6EAF0",
         "muted": "#8B95A5",
         "accent": "#3B82F6",
@@ -66,8 +67,9 @@ THEMES: Final[dict[str, dict[str, str]]] = {
     "light": {
         "bg": "#F7F8FA",
         "surface": "#FFFFFF",
-        "surface_alt": "#F1F3F6",
-        "border": "#DFE3EA",
+        "surface_alt": "#EEF1F6",
+        "border": "#D8DEE8",
+        "border_strong": "#94A3B8",
         "text": "#111827",
         "muted": "#5C6675",
         "accent": "#1D4ED8",
@@ -216,6 +218,7 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         --surface: {palette["surface"]};
         --surface-alt: {palette["surface_alt"]};
         --border: {palette["border"]};
+        --border-strong: {palette["border_strong"]};
         --text: {palette["text"]};
         --muted: {palette["muted"]};
         --accent: {palette["accent"]};
@@ -250,88 +253,153 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     [data-testid="stCaptionContainer"] p {{
         color: var(--muted) !important;
     }}
-    /* Nav pills (st.segmented_control / st.pills) */
+    /* Header toolbar stays transparent with readable icons */
+    [data-testid="stHeader"] button,
+    [data-testid="stToolbar"] button {{
+        background-color: transparent !important;
+        border-color: transparent !important;
+        color: var(--muted) !important;
+    }}
+    [data-testid="stHeader"] button *,
+    [data-testid="stToolbar"] button * {{
+        color: var(--muted) !important;
+        fill: var(--muted) !important;
+    }}
+    /* All standard & segmented-control buttons */
     [data-testid="stSegmentedControl"],
-    [data-testid="stButtonGroup"] {{
+    [data-testid="stButtonGroup"],
+    [data-baseweb="button-group"] {{
         background-color: transparent !important;
     }}
-    [data-testid="stSegmentedControl"] button,
-    [data-testid="stButtonGroup"] button {{
-        background-color: var(--surface) !important;
-        color: var(--text) !important;
-        border: 1px solid var(--border) !important;
-    }}
-    [data-testid="stSegmentedControl"] button:hover,
-    [data-testid="stButtonGroup"] button:hover {{
-        background-color: var(--surface-alt) !important;
-        border-color: var(--accent) !important;
-    }}
-    [data-testid="stSegmentedControl"] button[aria-checked="true"],
-    [data-testid="stButtonGroup"] button[aria-checked="true"],
-    button[data-testid="stBaseButton-segmented_controlActive"],
-    button[kind="segmented_controlActive"] {{
-        background-color: var(--accent) !important;
-        border-color: var(--accent) !important;
-        color: #FFFFFF !important;
-    }}
-    [data-testid="stSegmentedControl"] button[aria-checked="true"] *,
-    [data-testid="stButtonGroup"] button[aria-checked="true"] *,
-    button[data-testid="stBaseButton-segmented_controlActive"] *,
-    button[kind="segmented_controlActive"] * {{
-        color: #FFFFFF !important;
-    }}
-    /* Standard & number-input buttons */
-    [data-testid="stButton"] button,
-    button[data-testid="stBaseButton-secondary"],
+    button[data-testid^="stBaseButton-"],
     button[data-testid="stNumberInputStepDown"],
     button[data-testid="stNumberInputStepUp"] {{
         background-color: var(--surface) !important;
         color: var(--text) !important;
         border: 1px solid var(--border) !important;
     }}
-    [data-testid="stButton"] button:hover,
-    button[data-testid="stBaseButton-secondary"]:hover,
+    button[data-testid^="stBaseButton-"]:hover,
     button[data-testid="stNumberInputStepDown"]:hover,
     button[data-testid="stNumberInputStepUp"]:hover {{
         background-color: var(--surface-alt) !important;
         border-color: var(--accent) !important;
     }}
-    [data-testid="stButton"] button *,
-    button[data-testid="stBaseButton-secondary"] *,
+    button[data-testid^="stBaseButton-"] *,
     button[data-testid="stNumberInputStepDown"] svg,
     button[data-testid="stNumberInputStepUp"] svg {{
         color: var(--text) !important;
         fill: var(--text) !important;
     }}
-    /* Selectboxes, inputs, dropdown menus & multiselect chips */
+    /* Active nav pill / primary button */
+    button[data-testid="stBaseButton-segmented_controlActive"],
+    button[data-testid="stBaseButton-pillsActive"],
+    button[data-testid="stBaseButton-primary"],
+    [data-testid="stSegmentedControl"] button[aria-checked="true"],
+    [data-testid="stSegmentedControl"] button[aria-pressed="true"],
+    [data-testid="stButtonGroup"] button[aria-checked="true"],
+    [data-testid="stButtonGroup"] button[aria-pressed="true"],
+    [data-baseweb="button-group"] button[aria-checked="true"],
+    [data-baseweb="button-group"] button[aria-pressed="true"] {{
+        background-color: var(--accent) !important;
+        border-color: var(--accent) !important;
+        color: #FFFFFF !important;
+    }}
+    button[data-testid="stBaseButton-segmented_controlActive"] *,
+    button[data-testid="stBaseButton-pillsActive"] *,
+    button[data-testid="stBaseButton-primary"] *,
+    [data-testid="stSegmentedControl"] button[aria-checked="true"] *,
+    [data-testid="stSegmentedControl"] button[aria-pressed="true"] *,
+    [data-testid="stButtonGroup"] button[aria-checked="true"] *,
+    [data-testid="stButtonGroup"] button[aria-pressed="true"] *,
+    [data-baseweb="button-group"] button[aria-checked="true"] *,
+    [data-baseweb="button-group"] button[aria-pressed="true"] * {{
+        color: #FFFFFF !important;
+        fill: #FFFFFF !important;
+    }}
+    /* Radio buttons (fixes dark unselected dots in Light mode) */
+    [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child {{
+        background-color: var(--surface) !important;
+        border: 2px solid var(--border-strong) !important;
+    }}
+    [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child > div {{
+        background-color: transparent !important;
+    }}
+    [data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) > div:first-child {{
+        background-color: var(--accent) !important;
+        border-color: var(--accent) !important;
+    }}
+    [data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) > div:first-child > div {{
+        background-color: #FFFFFF !important;
+    }}
+    /* Checkboxes (excludes st.toggle which uses role="switch") */
+    label[data-baseweb="checkbox"]:not(:has(input[role="switch"])) > span:first-of-type {{
+        background-color: var(--surface) !important;
+        border: 1.5px solid var(--border-strong) !important;
+    }}
+    label[data-baseweb="checkbox"]:not(:has(input[role="switch"])):has(input:checked) > span:first-of-type {{
+        background-color: var(--accent) !important;
+        border-color: var(--accent) !important;
+    }}
+    /* Toggle switch (Light mode) */
+    label[data-baseweb="checkbox"]:has(input[role="switch"]) > div:first-of-type {{
+        background-color: var(--border-strong) !important;
+    }}
+    label[data-baseweb="checkbox"]:has(input[role="switch"]:checked) > div:first-of-type {{
+        background-color: var(--accent) !important;
+    }}
+    label[data-baseweb="checkbox"]:has(input[role="switch"]) > div:first-of-type > div {{
+        background-color: #FFFFFF !important;
+    }}
+    /* Selectboxes, inputs, dropdown portals & multiselect tags */
     [data-baseweb="select"] > div,
+    [data-baseweb="input"],
     [data-baseweb="input"] > div,
     [data-baseweb="base-input"] {{
         background-color: var(--surface) !important;
         border-color: var(--border) !important;
         color: var(--text) !important;
     }}
+    [data-baseweb="select"] span,
+    [data-baseweb="select"] div,
     [data-baseweb="select"] input,
     [data-baseweb="base-input"] input {{
         color: var(--text) !important;
         -webkit-text-fill-color: var(--text) !important;
     }}
-    [data-baseweb="select"] svg {{
+    [data-baseweb="base-input"] input::placeholder,
+    [data-baseweb="select"] input::placeholder {{
+        color: var(--muted) !important;
+        -webkit-text-fill-color: var(--muted) !important;
+        opacity: 1 !important;
+    }}
+    [data-baseweb="select"] svg,
+    [data-baseweb="input"] svg {{
         fill: var(--muted) !important;
+        color: var(--muted) !important;
     }}
     [data-baseweb="popover"],
+    [data-baseweb="popover"] > div,
     [data-baseweb="menu"],
     ul[role="listbox"] {{
         background-color: var(--surface) !important;
         border: 1px solid var(--border) !important;
+        color: var(--text) !important;
     }}
     [data-baseweb="menu"] li,
-    ul[role="listbox"] li {{
+    ul[role="listbox"] li,
+    [role="option"] {{
         background-color: var(--surface) !important;
         color: var(--text) !important;
     }}
+    [data-baseweb="menu"] li *,
+    ul[role="listbox"] li *,
+    [role="option"] * {{
+        color: var(--text) !important;
+    }}
     [data-baseweb="menu"] li:hover,
-    ul[role="listbox"] li:hover {{
+    ul[role="listbox"] li:hover,
+    [role="option"]:hover,
+    [role="option"][aria-selected="true"] {{
         background-color: var(--surface-alt) !important;
     }}
     [data-baseweb="tag"] {{
@@ -344,15 +412,20 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         color: var(--text) !important;
         fill: var(--muted) !important;
     }}
-    /* Tabs, Metrics, Expanders, Alerts, Code & JSON */
+    /* Sub-tabs */
     [data-testid="stTabs"] button[role="tab"] {{
         background-color: transparent !important;
+        border: none !important;
+        color: var(--muted) !important;
+    }}
+    [data-testid="stTabs"] button[role="tab"] * {{
         color: var(--muted) !important;
     }}
     [data-testid="stTabs"] button[role="tab"][aria-selected="true"],
     [data-testid="stTabs"] button[role="tab"][aria-selected="true"] * {{
         color: var(--accent) !important;
     }}
+    /* Metrics, Expanders, Alerts, Code & JSON */
     [data-testid="stMetric"] {{
         background-color: var(--surface);
         border: 1px solid var(--border);
@@ -381,11 +454,18 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         color: var(--text) !important;
     }}
     [data-testid="stAlert"],
+    [data-testid="stAlert"] > div,
     [data-testid="stCode"],
     [data-testid="stJson"] {{
         background-color: var(--surface) !important;
         border: 1px solid var(--border) !important;
         border-radius: 8px;
+        color: var(--text) !important;
+    }}
+    [data-testid="stAlert"] > div {{
+        border: none !important;
+    }}
+    [data-testid="stAlert"] p {{
         color: var(--text) !important;
     }}
     .oracle-title {{
@@ -536,8 +616,62 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
 
 
 # ==========================================
-# 2. CACHED DATA LOADERS (LAZY PER PAGE)
+# 2. DB DIAGNOSTIC & CACHED DATA LOADERS
 # ==========================================
+@st.cache_data(ttl=60, show_spinner=False)
+def check_db_status() -> dict[str, Any]:
+    """Distinguishes connection errors, missing v2 schemas, and unhydrated Gold marts."""
+    try:
+        meta = run_query("""
+            SELECT
+                current_database() AS db_name,
+                to_regclass('gold.gold_screener_latest') IS NOT NULL AS has_screener,
+                to_regclass('gold.gold_intraday_radar') IS NOT NULL AS has_radar,
+                to_regclass('ops.pipeline_runs') IS NOT NULL AS has_ops
+        """)
+        row = meta.iloc[0]
+        has_screener = bool(row["has_screener"])
+        has_radar = bool(row["has_radar"])
+        has_ops = bool(row["has_ops"])
+        if not (has_screener and has_radar and has_ops):
+            missing = [
+                name
+                for name, ok in (
+                    ("gold.gold_screener_latest", has_screener),
+                    ("gold.gold_intraday_radar", has_radar),
+                    ("ops.pipeline_runs", has_ops),
+                )
+                if not ok
+            ]
+            return {
+                "state": "missing_schema",
+                "db_name": str(row["db_name"]),
+                "detail": f"Missing v2 tables/marts: {', '.join(missing)}",
+            }
+
+        counts = run_query("""
+            SELECT
+                (SELECT COUNT(*) FROM gold.gold_screener_latest) AS screener_rows,
+                (SELECT COUNT(*) FROM gold.gold_intraday_radar) AS radar_rows
+        """)
+        s_rows = int(counts.iloc[0]["screener_rows"])
+        r_rows = int(counts.iloc[0]["radar_rows"])
+        if s_rows == 0 and r_rows == 0:
+            return {
+                "state": "empty",
+                "db_name": str(row["db_name"]),
+                "detail": "v2 schemas exist, but Gold marts currently have 0 rows.",
+            }
+        return {"state": "ok", "db_name": str(row["db_name"]), "detail": ""}
+    except Exception as exc:
+        msg = str(exc).splitlines()[0][:220]
+        return {
+            "state": "error",
+            "db_name": "",
+            "detail": f"{type(exc).__name__}: {msg}",
+        }
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_masthead_meta() -> tuple[str, int]:
     """Lightweight 1-row query for the header status strip."""
@@ -905,7 +1039,10 @@ if "active_page" not in st.session_state:
 active_palette = THEMES["light"] if st.session_state["light_mode"] else THEMES["dark"]
 _inject_theme_css(active_palette)
 
-last_ts_str, macro_penalty = fetch_masthead_meta()
+db_status = check_db_status()
+last_ts_str, macro_penalty = (
+    fetch_masthead_meta() if db_status["state"] == "ok" else ("Awaiting data", 0)
+)
 
 mkt_label, _ = _market_status_ist()
 mkt_dot = "dot-pos" if mkt_label == "NSE OPEN" else "dot-muted"
@@ -959,6 +1096,23 @@ with nav_right:
         st.rerun()
 
 st.markdown('<hr class="oracle-divider">', unsafe_allow_html=True)
+
+if db_status["state"] == "error":
+    st.error(
+        f"Database connection error — {db_status['detail']}. "
+        "Verify NEON_HOST, NEON_USER, NEON_PASSWORD, NEON_DB in Streamlit Secrets."
+    )
+elif db_status["state"] == "missing_schema":
+    st.warning(
+        f"Connected to `{db_status['db_name']}`, but v2 tables are not initialized "
+        f"({db_status['detail']}). Run `sql/00`–`sql/04` and `dbt run` against this Neon branch."
+    )
+elif db_status["state"] == "empty":
+    st.info(
+        f"Connected to `{db_status['db_name']}` — v2 schemas exist with 0 rows. "
+        "Trigger the EOD Lakehouse DAG and Intraday Pipeline to populate Gold marts."
+    )
+
 page = st.session_state["active_page"]
 
 
