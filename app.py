@@ -371,38 +371,47 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     label[data-baseweb="checkbox"]:has(input[role="switch"]) > div:first-of-type > div {{
         background-color: #FFFFFF !important;
     }}
-    /* Selectboxes, text inputs, number inputs & dropdown menus */
-    [data-testid="stSelectbox"] [data-baseweb="select"] > div,
-    [data-testid="stSelectbox"] [data-baseweb="select"] > div > div,
-    [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
-    [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div,
+        /* Selectboxes, multiselects, text/number inputs & dropdown menus */
+    .stSelectbox [data-baseweb="select"],
+    .stSelectbox [data-baseweb="select"] div,
+    [data-testid="stSelectbox"] [data-baseweb="select"],
+    [data-testid="stSelectbox"] [data-baseweb="select"] div,
+    [data-testid="stMultiSelect"] [data-baseweb="select"],
+    [data-testid="stMultiSelect"] [data-baseweb="select"] div,
     [data-testid="stTextInput"] [data-baseweb="input"],
     [data-testid="stTextInput"] [data-baseweb="base-input"],
     [data-testid="stTextInput"] input,
     [data-testid="stNumberInput"] [data-baseweb="input"],
     [data-testid="stNumberInput"] [data-baseweb="base-input"],
     [data-testid="stNumberInput"] input,
-    [data-baseweb="select"] > div,
+    [data-baseweb="select"],
+    [data-baseweb="select"] div,
     [data-baseweb="input"],
-    [data-baseweb="input"] > div,
+    [data-baseweb="input"] div,
     [data-baseweb="base-input"],
     [data-baseweb="base-input"] input {{
         background-color: var(--surface) !important;
+        background: var(--surface) !important;
         color: var(--text) !important;
         -webkit-text-fill-color: var(--text) !important;
         box-shadow: none !important;
     }}
-    [data-baseweb="select"] > div,
-    [data-baseweb="input"] {{
+    [data-testid="stSelectbox"] [data-baseweb="select"],
+    [data-testid="stMultiSelect"] [data-baseweb="select"],
+    [data-testid="stTextInput"] [data-baseweb="input"],
+    [data-testid="stNumberInput"] [data-baseweb="input"] {{
         border: 1px solid var(--border) !important;
-        border-color: var(--border) !important;
+        border-radius: 8px !important;
+        overflow: hidden;
     }}
+    [data-testid="stSelectbox"] [data-baseweb="select"] div,
+    [data-testid="stMultiSelect"] [data-baseweb="select"] div,
     [data-baseweb="base-input"] {{
         border: none !important;
     }}
     [data-baseweb="select"] span,
-    [data-baseweb="select"] div,
     [data-baseweb="select"] input {{
+        background-color: transparent !important;
         color: var(--text) !important;
         -webkit-text-fill-color: var(--text) !important;
     }}
@@ -418,24 +427,28 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         color: var(--muted) !important;
     }}
     [data-baseweb="popover"],
-    [data-baseweb="popover"] > div,
+    [data-baseweb="popover"] div,
     [data-baseweb="menu"],
-    ul[role="listbox"] {{
-        background-color: var(--surface) !important;
-        border: 1px solid var(--border) !important;
-        color: var(--text) !important;
-    }}
-    [data-baseweb="menu"] li,
+    [data-testid="stSelectboxVirtualDropdown"],
+    [data-testid="stSelectboxVirtualDropdown"] li,
+    [data-testid="stSelectboxVirtualDropdown"] div,
+    ul[role="listbox"],
     ul[role="listbox"] li,
     [role="option"] {{
         background-color: var(--surface) !important;
         color: var(--text) !important;
     }}
+    [data-baseweb="popover"] {{
+        border: 1px solid var(--border) !important;
+        border-radius: 8px !important;
+    }}
+    [data-testid="stSelectboxVirtualDropdown"] li *,
     [data-baseweb="menu"] li *,
     ul[role="listbox"] li *,
     [role="option"] * {{
         color: var(--text) !important;
     }}
+    [data-testid="stSelectboxVirtualDropdown"] li:hover,
     [data-baseweb="menu"] li:hover,
     ul[role="listbox"] li:hover,
     [role="option"]:hover,
@@ -577,7 +590,7 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     }}
     .oracle-strip-grid {{
         display: grid;
-        grid-template-columns: repeat(5, minmax(0, 1fr));
+        grid-template-columns: repeat(6, minmax(0, 1fr));
         gap: 10px;
         margin: 0.5rem 0 1rem 0;
     }}
