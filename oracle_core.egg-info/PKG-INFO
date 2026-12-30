@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: oracle-core
+Version: 2.0.0
+Summary: Shared quantitative indicator math, DQ gates, and DB utilities for The Market Oracle
+Requires-Python: >=3.11
+Requires-Dist: numpy>=1.26
+Requires-Dist: pandas>=2.1
+Requires-Dist: SQLAlchemy<2.1,>=2.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0; extra == "dev"
+Requires-Dist: ruff>=0.8; extra == "dev"

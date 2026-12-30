@@ -1,7 +1,0 @@
-streamlit
-pandas
-yfinance
-psycopg2-binary
-SQLAlchemy
-plotly
-fyers-apiv3==3.0.4

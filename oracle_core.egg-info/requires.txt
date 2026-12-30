@@ -1,0 +1,7 @@
+numpy>=1.26
+pandas>=2.1
+SQLAlchemy<2.1,>=2.0
+
+[dev]
+pytest>=8.0
+ruff>=0.8
