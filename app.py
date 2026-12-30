@@ -1,5 +1,16 @@
+"""
+The Market Oracle — v2 Quantitative Equity & Intraday Desk UI.
+Thin Streamlit presentation layer reading dbt-tested Gold marts, Silver history,
+and Ops telemetry via oracle_core.
+"""
+
+from __future__ import annotations
+
 import datetime
+import hmac
+import json
 import os
+from typing import Any, Final
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -11,29 +22,80 @@ from plotly.subplots import make_subplots
 from sqlalchemy import text
 
 from oracle_core.db import get_engine
-from oracle_core.serving import set_active_data_source
+from oracle_core.serving import (
+    load_active_portfolio,
+    load_closed_trade_history,
+    load_daily_pnl_curve,
+    load_intraday_radar,
+    load_market_breadth_history,
+    load_pipeline_health,
+    load_screener_latest,
+    set_active_data_source,
+)
 
-IST = ZoneInfo("Asia/Kolkata")
-UTC = ZoneInfo("UTC")
+IST: Final[ZoneInfo] = ZoneInfo("Asia/Kolkata")
+BENCHMARK_TICKER: Final[str] = "NIFTYBEES.NS"
+KNOWN_ETFS: Final[frozenset[str]] = frozenset(
+    {
+        "SILVERBEES.NS",
+        "GOLDBEES.NS",
+        "NIFTYBEES.NS",
+        "BANKBEES.NS",
+        "ITBEES.NS",
+        "LIQUIDBEES.NS",
+    }
+)
+PAGES: Final[list[str]] = ["Overview", "Screener", "Charts", "Portfolio", "System"]
+
+THEMES: Final[dict[str, dict[str, str]]] = {
+    "dark": {
+        "bg": "#0B0E11",
+        "surface": "#131720",
+        "surface_alt": "#1A202C",
+        "border": "#232A36",
+        "text": "#E6EAF0",
+        "muted": "#8B95A5",
+        "accent": "#3B82F6",
+        "pos": "#26A69A",
+        "neg": "#EF5350",
+        "warn": "#D99A26",
+        "grid": "#1F2633",
+        "plotly_template": "plotly_dark",
+    },
+    "light": {
+        "bg": "#F7F8FA",
+        "surface": "#FFFFFF",
+        "surface_alt": "#F1F3F6",
+        "border": "#DFE3EA",
+        "text": "#111827",
+        "muted": "#5C6675",
+        "accent": "#1D4ED8",
+        "pos": "#0F766E",
+        "neg": "#C0392B",
+        "warn": "#B45309",
+        "grid": "#E7EBF0",
+        "plotly_template": "plotly_white",
+    },
+}
+
+st.set_page_config(
+    page_title="The Market Oracle",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
 
 # ==========================================
-# 1. PAGE CONFIGURATION & CONNECTION POOL
+# 1. SECRETS, ENGINE & HELPERS
 # ==========================================
-st.set_page_config(page_title="The Oracle: Global Intelligence", page_icon="⚖️", layout="wide")
-
-
 def _sync_streamlit_secrets() -> None:
-    """
-    Bridges Streamlit Cloud st.secrets into NEON_* env vars for oracle_core.get_engine().
-    Safely no-ops locally when no .streamlit/secrets.toml file exists.
-    """
+    """Bridges st.secrets into NEON_* env vars; safely no-ops without secrets.toml."""
     try:
         secrets = dict(st.secrets)
     except Exception:
         return
 
-    direct_keys = ("NEON_HOST", "NEON_USER", "NEON_PASSWORD", "NEON_DB", "NEON_PORT")
-    for key in direct_keys:
+    for key in ("NEON_HOST", "NEON_USER", "NEON_PASSWORD", "NEON_DB", "NEON_PORT"):
         if key not in os.environ and key in secrets:
             os.environ[key] = str(secrets[key])
 
@@ -64,6 +126,16 @@ def _sync_streamlit_secrets() -> None:
             os.environ["NEON_DB"] = db_name
 
 
+def _get_admin_passcode() -> str:
+    """Reads optional ADMIN_PASSCODE from env or st.secrets."""
+    env_val = os.environ.get("ADMIN_PASSCODE", "").strip()
+    if env_val:
+        return env_val
+    try:
+        return str(st.secrets.get("ADMIN_PASSCODE", "")).strip()
+    except Exception:
+        return ""
+
 
 @st.cache_resource
 def get_db_engine():
@@ -71,7 +143,7 @@ def get_db_engine():
     return get_engine(driver="psycopg2")
 
 
-def run_query(sql_str: str, params: dict | None = None) -> pd.DataFrame:
+def run_query(sql_str: str, params: dict[str, Any] | None = None) -> pd.DataFrame:
     with get_db_engine().connect() as conn:
         return pd.read_sql(text(sql_str), conn, params=params or {})
 
@@ -88,283 +160,378 @@ def upsert_system_config(key_name: str, key_value: str) -> None:
         conn.execute(sql, {"k": key_name, "v": key_value})
 
 
-st.markdown(
-    """
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or pd.isna(val):
+        return default
+    return float(val)
+
+
+def _format_inr(amount: float) -> str:
+    sign = "-" if amount < 0 else ""
+    return f"{sign}₹{abs(amount):,.2f}"
+
+
+def _market_status_ist() -> tuple[str, str]:
+    now_ist = datetime.datetime.now(IST)
+    if now_ist.weekday() >= 5:
+        return "NSE CLOSED", "Weekend"
+    hour_dec = now_ist.hour + (now_ist.minute / 60.0)
+    if 9.25 <= hour_dec <= 15.50:
+        return "NSE OPEN", "Live session"
+    return "NSE CLOSED", "After hours"
+
+
+def _is_etf(ticker: str) -> bool:
+    return ticker in KNOWN_ETFS or ticker.endswith("BEES.NS")
+
+
+def _parse_dq_warnings(raw: Any) -> list[dict[str, Any]]:
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
+        return []
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict)]
+        except Exception:
+            return []
+    return []
+
+
+def _inject_theme_css(palette: dict[str, str]) -> None:
+    css = f"""
     <style>
-    .main { background-color: #0e1117; }
-    .stMetric {
-        background-color: #161b22;
-        border: 1px solid #30363d;
-        padding: 15px;
+    :root {{
+        --bg: {palette["bg"]};
+        --surface: {palette["surface"]};
+        --surface-alt: {palette["surface_alt"]};
+        --border: {palette["border"]};
+        --text: {palette["text"]};
+        --muted: {palette["muted"]};
+        --accent: {palette["accent"]};
+        --pos: {palette["pos"]};
+        --neg: {palette["neg"]};
+        --warn: {palette["warn"]};
+    }}
+    html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+        background-color: var(--bg);
+        color: var(--text);
+        font-variant-numeric: tabular-nums;
+    }}
+    [data-testid="stHeader"] {{
+        background-color: transparent;
+        height: 2rem;
+    }}
+    [data-testid="stSidebar"] {{
+        display: none;
+    }}
+    [data-testid="stMainBlockContainer"] {{
+        padding-top: 1.5rem;
+        padding-bottom: 2.5rem;
+        max-width: 1440px;
+    }}
+    h1, h2, h3, h4, p, label, span {{
+        color: var(--text);
+    }}
+    [data-testid="stMetric"] {{
+        background-color: var(--surface);
+        border: 1px solid var(--border);
         border-radius: 10px;
-    }
+        padding: 14px 16px;
+    }}
+    [data-testid="stMetricLabel"] p {{
+        color: var(--muted) !important;
+        font-size: 0.78rem !important;
+        font-weight: 500;
+        letter-spacing: 0.02em;
+        text-transform: uppercase;
+    }}
+    [data-testid="stMetricValue"] {{
+        color: var(--text) !important;
+        font-size: 1.35rem !important;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }}
+    [data-testid="stExpander"] {{
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+    }}
+    .oracle-title {{
+        font-size: 1.45rem;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+        color: var(--text);
+        margin: 0;
+        line-height: 1.2;
+    }}
+    .oracle-subtitle {{
+        font-size: 0.82rem;
+        color: var(--muted);
+        margin: 2px 0 0 0;
+    }}
+    .oracle-status-row {{
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        justify-content: flex-end;
+        align-items: center;
+        margin-top: 4px;
+    }}
+    .oracle-pill {{
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 500;
+        white-space: nowrap;
+    }}
+    .oracle-pill strong {{
+        color: var(--text);
+        font-weight: 600;
+    }}
+    .dot-pos {{
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--pos);
+        display: inline-block;
+    }}
+    .dot-warn {{
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--warn);
+        display: inline-block;
+    }}
+    .dot-muted {{
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--muted);
+        display: inline-block;
+    }}
+    .oracle-strip-grid {{
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 10px;
+        margin: 0.5rem 0 1rem 0;
+    }}
+    .oracle-ticker-card {{
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+    }}
+    .oracle-ticker-name {{
+        font-size: 0.70rem;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+    }}
+    .oracle-ticker-val {{
+        font-size: 0.98rem;
+        font-weight: 600;
+        color: var(--text);
+        margin-top: 2px;
+        font-variant-numeric: tabular-nums;
+    }}
+    .oracle-ticker-delta-pos {{
+        font-size: 0.74rem;
+        font-weight: 600;
+        color: var(--pos);
+    }}
+    .oracle-ticker-delta-neg {{
+        font-size: 0.74rem;
+        font-weight: 600;
+        color: var(--neg);
+    }}
+    .oracle-ticker-delta-flat {{
+        font-size: 0.74rem;
+        font-weight: 500;
+        color: var(--muted);
+    }}
+    .oracle-section-label {{
+        font-size: 0.78rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin: 0.6rem 0 0.4rem 0;
+    }}
+    .oracle-divider {{
+        border: none;
+        border-top: 1px solid var(--border);
+        margin: 0.9rem 0 1.1rem 0;
+    }}
+    .oracle-arch-row {{
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+        margin: 0.4rem 0 1rem 0;
+    }}
+    .oracle-arch-card {{
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px 14px;
+    }}
+    .oracle-arch-step {{
+        font-size: 0.68rem;
+        color: var(--accent);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        font-weight: 600;
+    }}
+    .oracle-arch-title {{
+        font-size: 0.92rem;
+        font-weight: 600;
+        color: var(--text);
+        margin-top: 2px;
+    }}
+    .oracle-arch-desc {{
+        font-size: 0.76rem;
+        color: var(--muted);
+        margin-top: 3px;
+        line-height: 1.35;
+    }}
+    .oracle-score-strip {{
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 0.4rem 0 0.8rem 0;
+    }}
+    @media (max-width: 900px) {{
+        .oracle-strip-grid, .oracle-arch-row {{
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }}
+        .oracle-status-row {{
+            justify-content: flex-start;
+        }}
+    }}
     </style>
-    """,
-    unsafe_allow_html=True,
-)
+    """
+    st.markdown(css, unsafe_allow_html=True)
 
 
 # ==========================================
-# 2. DATA LOADERS (v2 Gold / Silver / Ops)
+# 2. CACHED DATA LOADERS
 # ==========================================
-@st.cache_data(ttl=900)
-def load_market_breadth() -> pd.DataFrame:
+@st.cache_data(ttl=60)
+def fetch_screener_df() -> pd.DataFrame:
     try:
-        return run_query("""
-            SELECT
-                snapshot_ts,
-                universe_size,
-                elite_bulls,
-                terminal_bears,
-                elite_bullish_percentage,
-                terminal_bearish_percentage,
-                macro_toxicity_penalty
-            FROM gold.market_breadth_history
-            ORDER BY snapshot_ts DESC
-            LIMIT 1
-        """)
+        return load_screener_latest(get_db_engine())
     except Exception:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=900)
-def load_ledger_scoreboard() -> pd.DataFrame:
+@st.cache_data(ttl=60)
+def fetch_radar_df() -> pd.DataFrame:
+    try:
+        return load_intraday_radar(get_db_engine())
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=60)
+def fetch_portfolio_df() -> pd.DataFrame:
+    try:
+        return load_active_portfolio(get_db_engine())
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=120)
+def fetch_pnl_curve_df() -> pd.DataFrame:
+    try:
+        return load_daily_pnl_curve(get_db_engine())
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=60)
+def fetch_closed_trades_df(limit: int = 500) -> pd.DataFrame:
+    try:
+        return load_closed_trade_history(get_db_engine(), limit=limit)
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=180)
+def fetch_breadth_df(days: int = 30) -> pd.DataFrame:
+    try:
+        return load_market_breadth_history(get_db_engine(), days=days)
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=30)
+def fetch_pipeline_health_df(limit: int = 40) -> pd.DataFrame:
+    try:
+        return load_pipeline_health(get_db_engine(), limit=limit)
+    except Exception:
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=60)
+def fetch_system_config_map() -> dict[str, str]:
+    try:
+        df = run_query("SELECT key_name, key_value FROM ops.system_config")
+        if df.empty:
+            return {}
+        return {str(r["key_name"]): str(r["key_value"]) for _, r in df.iterrows()}
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=60)
+def fetch_today_orders_df() -> pd.DataFrame:
     try:
         return run_query("""
             SELECT
-                COUNT(*) AS total_signals,
-                COALESCE(SUM(CASE WHEN net_realized_pnl > 0 THEN 1 ELSE 0 END), 0) AS total_wins,
-                ROUND(AVG(pnl_percentage)::numeric, 2) AS average_return
+                trade_id,
+                ticker,
+                strategy_timeframe,
+                entry_ts,
+                exit_ts,
+                entry_signal,
+                exit_signal,
+                entry_price,
+                exit_price,
+                quantity,
+                allocated_capital,
+                net_realized_pnl,
+                pnl_percentage,
+                status,
+                outcome
             FROM gold.trade_ledger
-            WHERE status = 'CLOSED'
-        """)
-    except Exception as e:
-        st.error(f"Ledger Scoreboard SQL Error: {e}")
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=60)
-def load_wallet_metrics(timeframe: str) -> dict[str, float]:
-    cfg_key = (
-        "STARTING_INTRADAY_CAPITAL" if timeframe == "15m" else "STARTING_MACRO_CAPITAL"
-    )
-    default_seed = 50000.0 if timeframe == "15m" else 100000.0
-
-    df = run_query(
-        """
-        SELECT
-            COALESCE(
-                (
-                    SELECT key_value::numeric
-                    FROM ops.system_config
-                    WHERE key_name = :cfg_key
-                ),
-                :default_seed
-            ) AS seed_capital,
-            COALESCE(
-                (
-                    SELECT SUM(net_realized_pnl)
-                    FROM gold.trade_ledger
-                    WHERE strategy_timeframe = :tf AND status = 'CLOSED'
-                ),
-                0.0
-            ) AS realized_pnl,
-            COALESCE(
-                (
-                    SELECT SUM(allocated_capital)
-                    FROM gold.gold_active_portfolio
-                    WHERE strategy_timeframe = :tf
-                ),
-                0.0
-            ) AS invested_capital,
-            COALESCE(
-                (
-                    SELECT SUM(unrealized_pnl)
-                    FROM gold.gold_active_portfolio
-                    WHERE strategy_timeframe = :tf
-                ),
-                0.0
-            ) AS unrealized_pnl
-        """,
-        {"cfg_key": cfg_key, "default_seed": default_seed, "tf": timeframe},
-    )
-    row = df.iloc[0]
-    return {
-        "seed_capital": float(row["seed_capital"] or default_seed),
-        "realized_pnl": float(row["realized_pnl"] or 0.0),
-        "invested_capital": float(row["invested_capital"] or 0.0),
-        "unrealized_pnl": float(row["unrealized_pnl"] or 0.0),
-    }
-
-
-@st.cache_data(ttl=60)
-def load_active_portfolio(timeframe: str) -> pd.DataFrame:
-    try:
-        df = run_query(
-            """
-            SELECT
-                ticker AS "Ticker",
-                CASE
-                    WHEN strategy_timeframe = '1d' THEN 'Macro (1D)'
-                    WHEN strategy_timeframe = '15m' THEN 'Intraday (15m)'
-                    ELSE strategy_timeframe
-                END AS "Category",
-                1 AS "Signal Count",
-                ROUND(allocated_capital::numeric, 2) AS "Invested Amount",
-                TO_CHAR(
-                    entry_ts AT TIME ZONE 'Asia/Kolkata',
-                    'Mon DD, YYYY - HH12:MI AM'
-                ) AS "Entry Time",
-                ROUND(entry_price::numeric, 2) AS "Avg Entry Price",
-                ROUND(mark_price::numeric, 2) AS "Current Price",
-                ROUND(unrealized_pnl_pct::numeric, 2) AS "Unrealized PNL (%)"
-            FROM gold.gold_active_portfolio
-            WHERE strategy_timeframe = :tf
-            ORDER BY unrealized_pnl_pct DESC NULLS LAST
-            """,
-            {"tf": timeframe},
-        )
-        return df
-    except Exception as e:
-        st.error(f"Portfolio Load Error: {e}")
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=60)
-def load_daily_executions(timeframe: str) -> pd.DataFrame:
-    try:
-        return run_query(
-            """
-            SELECT
-                ticker AS "Ticker",
-                COALESCE(exit_signal, entry_signal) AS "Action",
-                ROUND(entry_price::numeric, 2) AS "Execution Price",
-                ROUND(exit_price::numeric, 2) AS "Exit Price",
-                TO_CHAR(entry_ts AT TIME ZONE 'Asia/Kolkata', 'HH12:MI AM') AS "Execution Time",
-                COALESCE(
-                    TO_CHAR(exit_ts AT TIME ZONE 'Asia/Kolkata', 'HH12:MI AM'),
-                    'Active'
-                ) AS "Exit Time",
-                CASE
-                    WHEN status = 'OPEN' THEN 'PENDING'
-                    ELSE COALESCE(outcome, status)
-                END AS "Status",
-                COALESCE(ROUND(pnl_percentage::numeric, 2), 0.00) AS "PNL (%)"
-            FROM gold.trade_ledger
-            WHERE strategy_timeframe = :tf
-              AND (
-                  DATE(entry_ts AT TIME ZONE 'Asia/Kolkata') =
-                      DATE(NOW() AT TIME ZONE 'Asia/Kolkata')
-                  OR DATE(exit_ts AT TIME ZONE 'Asia/Kolkata') =
-                      DATE(NOW() AT TIME ZONE 'Asia/Kolkata')
-              )
+            WHERE DATE(entry_ts AT TIME ZONE 'Asia/Kolkata') =
+                  DATE(NOW() AT TIME ZONE 'Asia/Kolkata')
+               OR DATE(exit_ts AT TIME ZONE 'Asia/Kolkata') =
+                  DATE(NOW() AT TIME ZONE 'Asia/Kolkata')
             ORDER BY COALESCE(exit_ts, entry_ts) DESC
-            """,
-            {"tf": timeframe},
-        )
-    except Exception as e:
-        st.error(f"Executions Load Error: {e}")
+        """)
+    except Exception:
         return pd.DataFrame()
 
 
 @st.cache_data(ttl=300)
-def load_period_performance(timeframe: str, days: int) -> pd.DataFrame:
-    try:
-        return run_query(
-            """
-            SELECT
-                trade_date_ist AS "Date",
-                COALESCE(
-                    ROUND((daily_realized_pnl / NULLIF(starting_capital, 0) * 100.0)::numeric, 2),
-                    0.00
-                ) AS "Daily PNL (%)"
-            FROM gold.gold_daily_pnl_curve
-            WHERE strategy_timeframe = :tf
-              AND trade_date_ist >= (DATE(NOW() AT TIME ZONE 'Asia/Kolkata') - CAST(:days AS INT))
-            ORDER BY trade_date_ist ASC
-            """,
-            {"tf": timeframe, "days": int(days)},
-        )
-    except Exception as e:
-        st.error(f"Performance Graph Error: {e}")
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_macro_trade_lifecycle(timeframe: str, days: int) -> pd.DataFrame:
-    try:
-        return run_query(
-            """
-            SELECT
-                ticker AS "Ticker",
-                TO_CHAR(entry_ts AT TIME ZONE 'Asia/Kolkata', 'Mon DD - HH12:MI AM') AS "Buy Time",
-                ROUND(entry_price::numeric, 2) AS "Buy Price",
-                COALESCE(
-                    TO_CHAR(exit_ts AT TIME ZONE 'Asia/Kolkata', 'Mon DD - HH12:MI AM'),
-                    CASE WHEN status != 'OPEN' THEN 'Closed' ELSE 'Active' END
-                ) AS "Sold Time",
-                ROUND(exit_price::numeric, 2) AS "Sold Price",
-                COALESCE(ROUND(pnl_percentage::numeric, 2), 0.00) AS "Net Return",
-                CASE
-                    WHEN status = 'OPEN' THEN 'PENDING'
-                    ELSE COALESCE(outcome, status)
-                END AS "Status"
-            FROM gold.trade_ledger
-            WHERE strategy_timeframe = :tf
-              AND (
-                  entry_ts >= NOW() - (CAST(:days AS INT) * INTERVAL '1 day')
-                  OR COALESCE(exit_ts, entry_ts) >= NOW() - (CAST(:days AS INT) * INTERVAL '1 day')
-              )
-            ORDER BY ticker ASC, COALESCE(exit_ts, entry_ts) DESC
-            """,
-            {"tf": timeframe, "days": int(days)},
-        )
-    except Exception:
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=900)
-def load_gold_data():
-    try:
-        df = run_query("""
-            SELECT
-                s.ticker,
-                ROUND(s.ltp::numeric, 2) AS latest_close,
-                ROUND(COALESCE(r.stochrsi_k, s.stochrsi_k_1d)::numeric, 2) AS stochrsi_15m,
-                CASE
-                    WHEN COALESCE(r.macd_black > r.macd_red, s.macd_bullish_1d)
-                        THEN 'BULLISH'
-                    ELSE 'BEARISH'
-                END AS trend_15m,
-                CASE
-                    WHEN s.nvi_bullish THEN 'ACCUMULATION'
-                    ELSE 'DISTRIBUTION'
-                END AS smart_money_daily,
-                s.buy_long_term_score,
-                s.action_tag,
-                s.data_as_of_ts
-            FROM gold.gold_screener_latest s
-            LEFT JOIN gold.gold_intraday_radar r ON s.ticker = r.ticker
-            ORDER BY s.buy_long_term_score DESC, s.ticker ASC
-        """)
-        if df.empty:
-            return None, None
-
-        latest_date = pd.to_datetime(df["data_as_of_ts"], utc=True).max()
-        ts_ist = latest_date.tz_convert(IST) if pd.notna(latest_date) else None
-        return df.drop(columns=["data_as_of_ts"]), ts_ist
-    except Exception:
-        return None, None
-
-
-@st.cache_data(ttl=900)
-def load_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
+def fetch_ohlc_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
+    """Joins Bronze OHLC bars with Silver indicators for chart drilldowns."""
     try:
         if timeframe == "1d":
             sql = """
                 SELECT
                     b.candle_ts AS datetime,
-                    b.open, b.high, b.low, b.close,
+                    b.open, b.high, b.low, b.close, b.volume,
+                    NULL::double precision AS vwap,
                     s.macd_black, s.macd_red, s.rsi_2,
                     s.stochrsi_k, s.stochrsi_d, s.rsi_14,
                     s.nvi_black, s.nvi_red
@@ -373,16 +540,16 @@ def load_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
                     ON b.ticker = s.ticker AND b.candle_ts = s.candle_ts
                 WHERE b.ticker = :ticker AND b.timeframe = '1d'
                 ORDER BY b.candle_ts DESC
-                LIMIT 300
+                LIMIT 260
             """
             df = run_query(sql, {"ticker": ticker})
         else:
-            # Supports both 15m natively and 1h by resampling 15m bars cleanly
-            row_limit = 600 if timeframe == "1h" else 300
+            row_limit = 600 if timeframe == "1h" else 260
             sql = """
                 SELECT
                     b.candle_ts AS datetime,
-                    b.open, b.high, b.low, b.close,
+                    b.open, b.high, b.low, b.close, b.volume,
+                    s.vwap,
                     s.macd_black, s.macd_red, s.rsi_2,
                     s.stochrsi_k, s.stochrsi_d, s.rsi_14,
                     NULL::double precision AS nvi_black,
@@ -399,10 +566,32 @@ def load_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
         if df.empty:
             return df
 
+        num_cols = [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "vwap",
+            "macd_black",
+            "macd_red",
+            "rsi_2",
+            "stochrsi_k",
+            "stochrsi_d",
+            "rsi_14",
+            "nvi_black",
+            "nvi_red",
+        ]
+        for col in num_cols:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+
         df["datetime"] = (
-            pd.to_datetime(df["datetime"], utc=True).dt.tz_convert(IST).dt.tz_localize(None)
+            pd.to_datetime(df["datetime"], utc=True)
+            .dt.tz_convert(IST)
+            .dt.tz_localize(None)
         )
-        df = df.sort_values(by="datetime", ascending=True)
+        df = df.sort_values("datetime", ascending=True)
 
         if timeframe == "1h":
             df = (
@@ -414,6 +603,8 @@ def load_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
                         "high": "max",
                         "low": "min",
                         "close": "last",
+                        "volume": "sum",
+                        "vwap": "last",
                         "macd_black": "last",
                         "macd_red": "last",
                         "rsi_2": "last",
@@ -427,399 +618,631 @@ def load_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
                 .dropna(subset=["close"])
                 .reset_index()
             )
-
-        return df
-    except Exception:
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=60)
-def load_etf_sniper_radar() -> pd.DataFrame:
-    try:
-        df = run_query("""
-            SELECT DISTINCT ON (ticker)
-                ticker AS "ETF Ticker",
-                TO_CHAR(
-                    entry_ts AT TIME ZONE 'Asia/Kolkata',
-                    'Mon DD, YYYY - HH12:MI AM'
-                ) AS "Time Locked",
-                entry_ts,
-                COALESCE(exit_signal, entry_signal) AS "Signal Type",
-                ROUND(entry_price::numeric, 2) AS "Entry Price",
-                strategy_timeframe AS "Timeframe",
-                CASE
-                    WHEN status = 'OPEN' THEN 'PENDING'
-                    ELSE COALESCE(outcome, status)
-                END AS "Status"
-            FROM gold.trade_ledger
-            WHERE ticker IN (
-                'SILVERBEES.NS', 'GOLDBEES.NS', 'NIFTYBEES.NS',
-                'BANKBEES.NS', 'ITBEES.NS', 'LIQUIDBEES.NS'
-            )
-              AND entry_ts >= NOW() - INTERVAL '30 days'
-            ORDER BY ticker, entry_ts DESC
-        """)
-        if not df.empty:
-            df = df.sort_values(by="entry_ts", ascending=False).drop(columns=["entry_ts"])
-        return df
-    except Exception:
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=60)
-def load_live_intraday_signals() -> pd.DataFrame:
-    try:
-        return run_query("""
-            SELECT
-                ticker AS "Stock",
-                ROUND(ltp::numeric, 2) AS "Current Price",
-                buy_intraday_score AS "Raw Intraday Score",
-                CASE
-                    WHEN has_open_15m THEN '🟢 BOUGHT (Active)'
-                    WHEN buy_intraday_score >= 80 THEN '⚡ LOCK (Pending Macro Check)'
-                    WHEN buy_intraday_score >= 70 THEN '🔥 HEATING UP'
-                    ELSE '⏳ WAITING'
-                END AS "Signal Status"
-            FROM gold.gold_intraday_radar
-            WHERE buy_intraday_score >= 50
-            ORDER BY buy_intraday_score DESC, pct_from_vwap DESC NULLS LAST
-            LIMIT 15
-        """)
+        return df.reset_index(drop=True)
     except Exception:
         return pd.DataFrame()
 
 
 @st.cache_data(ttl=300)
-def load_global_macro_pulse() -> dict:
-
-    tickers = {
+def fetch_global_macro_pulse() -> dict[str, dict[str, float]]:
+    """Fetches global context tickers via yfinance with graceful failure."""
+    symbols = {
         "NIFTY 50": "^NSEI",
         "S&P 500": "^GSPC",
         "USD / INR": "INR=X",
-        "Crude Oil": "CL=F",
+        "WTI Crude": "CL=F",
         "Bitcoin": "BTC-USD",
     }
-    results = {}
+    results: dict[str, dict[str, float]] = {}
     try:
         import yfinance as yf
-        for name, symbol in tickers.items():
-            t = yf.Ticker(symbol)
-            hist = t.history(period="5d")
+
+        for label, sym in symbols.items():
+            hist = yf.Ticker(sym).history(period="5d")
             if len(hist) >= 2:
-                pct_change = (
-                    (hist["Close"].iloc[-1] - hist["Close"].iloc[-2]) / hist["Close"].iloc[-2]
-                ) * 100
-                results[name] = {"value": hist["Close"].iloc[-1], "delta": pct_change}
+                prev = float(hist["Close"].iloc[-2])
+                curr = float(hist["Close"].iloc[-1])
+                delta = ((curr - prev) / prev * 100.0) if prev else 0.0
+                results[label] = {"value": curr, "delta": delta}
             elif len(hist) == 1:
-                results[name] = {"value": hist["Close"].iloc[-1], "delta": 0.0}
-        return results
+                results[label] = {"value": float(hist["Close"].iloc[-1]), "delta": 0.0}
     except Exception:
         return {}
+    return results
+
+
+def compute_wallet_summary(
+    cfg_map: dict[str, str],
+    closed_df: pd.DataFrame,
+    portfolio_df: pd.DataFrame,
+    scope: str = "all",
+) -> dict[str, float]:
+    seed_1d = _safe_float(cfg_map.get("STARTING_MACRO_CAPITAL"), 100000.0)
+    seed_15m = _safe_float(cfg_map.get("STARTING_INTRADAY_CAPITAL"), 50000.0)
+
+    if scope == "1d":
+        seed = seed_1d
+        tfs = ("1d",)
+    elif scope == "15m":
+        seed = seed_15m
+        tfs = ("15m",)
+    else:
+        seed = seed_1d + seed_15m
+        tfs = ("1d", "15m")
+
+    realized = 0.0
+    if not closed_df.empty and "strategy_timeframe" in closed_df.columns:
+        sub_c = closed_df[closed_df["strategy_timeframe"].isin(tfs)]
+        realized = _safe_float(pd.to_numeric(sub_c["net_realized_pnl"], errors="coerce").sum())
+
+    invested = 0.0
+    unrealized = 0.0
+    open_count = 0
+    if not portfolio_df.empty and "strategy_timeframe" in portfolio_df.columns:
+        sub_p = portfolio_df[portfolio_df["strategy_timeframe"].isin(tfs)]
+        open_count = len(sub_p)
+        invested = _safe_float(pd.to_numeric(sub_p["allocated_capital"], errors="coerce").sum())
+        unrealized = _safe_float(pd.to_numeric(sub_p["unrealized_pnl"], errors="coerce").sum())
+
+    equity = seed + realized + unrealized
+    cash = (seed + realized) - invested
+    ret_pct = ((equity - seed) / seed * 100.0) if seed > 0 else 0.0
+    return {
+        "seed": seed,
+        "realized": realized,
+        "invested": invested,
+        "unrealized": unrealized,
+        "equity": equity,
+        "cash": cash,
+        "ret_pct": ret_pct,
+        "open_count": float(open_count),
+    }
+
+
+def _apply_plotly_theme(fig: go.Figure, palette: dict[str, str], height: int = 320) -> go.Figure:
+    fig.update_layout(
+        template=palette["plotly_template"],
+        height=height,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(color=palette["text"], size=12),
+        margin=dict(l=8, r=12, t=28, b=8),
+        hoverlabel=dict(bgcolor=palette["surface"], font_color=palette["text"]),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+    )
+    fig.update_xaxes(gridcolor=palette["grid"], zerolinecolor=palette["border"])
+    fig.update_yaxes(gridcolor=palette["grid"], zerolinecolor=palette["border"])
+    return fig
+
+
+def _render_macro_strip(macro_data: dict[str, dict[str, float]]) -> None:
+    if not macro_data:
+        return
+    cards: list[str] = []
+    inverse_assets = {"USD / INR", "WTI Crude"}
+    for label, stats in macro_data.items():
+        val = stats["value"]
+        delta = stats["delta"]
+        is_inv = label in inverse_assets
+        if abs(delta) < 0.005:
+            d_cls = "oracle-ticker-delta-flat"
+        elif (delta > 0 and not is_inv) or (delta < 0 and is_inv):
+            d_cls = "oracle-ticker-delta-pos"
+        else:
+            d_cls = "oracle-ticker-delta-neg"
+        sign = "+" if delta > 0 else ""
+        cards.append(
+            f'<div class="oracle-ticker-card">'
+            f'<div class="oracle-ticker-name">{label}</div>'
+            f'<div class="oracle-ticker-val">{val:,.2f}</div>'
+            f'<div class="{d_cls}">{sign}{delta:.2f}%</div>'
+            f"</div>"
+        )
+    st.markdown(f'<div class="oracle-strip-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
 # ==========================================
-# 3. TOP LEVEL: BREADTH RADAR
+# 3. THEME TOGGLE, MASTHEAD & TOP NAVBAR
 # ==========================================
-st.markdown("### 📡 Institutional Market Breadth")
-breadth_df = load_market_breadth()
-try:
+if "light_mode" not in st.session_state:
+    st.session_state["light_mode"] = False
+if "active_page" not in st.session_state:
+    st.session_state["active_page"] = "Overview"
+
+active_palette = THEMES["light"] if st.session_state["light_mode"] else THEMES["dark"]
+_inject_theme_css(active_palette)
+
+# Load shared light-weight datasets once per rerun
+screener_df = fetch_screener_df()
+radar_df = fetch_radar_df()
+portfolio_df = fetch_portfolio_df()
+breadth_df = fetch_breadth_df(days=30)
+closed_df = fetch_closed_trades_df(limit=500)
+cfg_map = fetch_system_config_map()
+
+# Derive latest IST timestamp & macro shield penalty
+last_ts_str = "Awaiting data"
+if not screener_df.empty and "data_as_of_ts" in screener_df.columns:
+    max_ts = pd.to_datetime(screener_df["data_as_of_ts"], utc=True).max()
+    if pd.notna(max_ts):
+        last_ts_str = max_ts.tz_convert(IST).strftime("%d %b, %I:%M %p IST")
+
+macro_penalty = 0
+if not breadth_df.empty and "macro_toxicity_penalty" in breadth_df.columns:
+    macro_penalty = int(_safe_float(breadth_df["macro_toxicity_penalty"].iloc[-1], 0))
+
+mkt_label, _ = _market_status_ist()
+mkt_dot = "dot-pos" if mkt_label == "NSE OPEN" else "dot-muted"
+pen_dot = "dot-warn" if macro_penalty >= 20 else "dot-pos"
+
+head_left, head_right, head_toggle = st.columns([4.2, 4.8, 1.3], vertical_alignment="center")
+with head_left:
+    st.markdown(
+        '<div class="oracle-title">The Market Oracle</div>'
+        '<div class="oracle-subtitle">'
+        "NSE Quantitative Equity & Intraday Lakehouse (Bronze / Silver / Gold)"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+with head_right:
+    st.markdown(
+        '<div class="oracle-status-row">'
+        f'<span class="oracle-pill"><span class="{mkt_dot}"></span>'
+        f"<strong>{mkt_label}</strong></span>"
+        f'<span class="oracle-pill">Data: <strong>{last_ts_str}</strong></span>'
+        f'<span class="oracle-pill"><span class="{pen_dot}"></span>'
+        f"Macro Shield: <strong>-{macro_penalty} pts</strong></span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+with head_toggle:
+    st.toggle("Light mode", key="light_mode")
+
+nav_left, nav_right = st.columns([8.5, 1.5], vertical_alignment="center")
+with nav_left:
+    if hasattr(st, "segmented_control"):
+        picked = st.segmented_control(
+            "Navigation",
+            options=PAGES,
+            default=st.session_state["active_page"],
+            label_visibility="collapsed",
+        )
+        if picked is not None:
+            st.session_state["active_page"] = picked
+    else:
+        st.session_state["active_page"] = st.radio(
+            "Navigation",
+            options=PAGES,
+            index=PAGES.index(st.session_state["active_page"]),
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+with nav_right:
+    if st.button("Refresh data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+st.markdown('<hr class="oracle-divider">', unsafe_allow_html=True)
+page = st.session_state["active_page"]
+
+
+# ==========================================
+# 4. PAGE: OVERVIEW
+# ==========================================
+if page == "Overview":
+    _render_macro_strip(fetch_global_macro_pulse())
+
+    combined = compute_wallet_summary(cfg_map, closed_df, portfolio_df, scope="all")
+    total_closed = len(closed_df)
+    if total_closed > 0:
+        pnl_vals = pd.to_numeric(closed_df["net_realized_pnl"], errors="coerce").fillna(0.0)
+        win_rate = float((pnl_vals > 0).mean() * 100.0)
+        avg_ret = float(pd.to_numeric(closed_df["pnl_percentage"], errors="coerce").mean() or 0.0)
+        win_value = f"{win_rate:.1f}%"
+        win_delta = f"{total_closed} closed · avg {avg_ret:.2f}%"
+    else:
+        win_value = "—"
+        win_delta = "Forward-testing active"
+
     if not breadth_df.empty:
-        col1, col2, col3 = st.columns(3)
-        col1.metric(
-            label="🐂 Elite Bullish %",
-            value=f"{breadth_df['elite_bullish_percentage'].iloc[0]}%",
-            delta="Strict Confluence",
-        )
-        col2.metric(
-            label="🐻 Terminal Bearish %",
-            value=f"{breadth_df['terminal_bearish_percentage'].iloc[0]}%",
-            delta="-Avoid",
-            delta_color="inverse",
-        )
-        col3.metric(
-            label="🎯 Active Targets",
-            value=f"{breadth_df['elite_bulls'].iloc[0]} Stocks",
-            delta="Ready for Screener",
-        )
-        st.divider()
-except Exception as e:
-    st.warning(f"Market Breadth Radar offline: {e}")
-
-
-# ==========================================
-# 4. SIDEBAR
-# ==========================================
-data_result = load_gold_data()
-st.sidebar.divider()
-st.sidebar.subheader("🔀 Data Source Router")
-try:
-    src_df = run_query("""
-        SELECT key_value
-        FROM ops.system_config
-        WHERE key_name = 'ACTIVE_DATA_SOURCE'
-    """)
-    current_source = str(src_df.iloc[0]["key_value"]) if not src_df.empty else "YAHOO"
-    if current_source not in ("YAHOO", "FYERS"):
-        current_source = "YAHOO"
-
-    new_source = st.sidebar.radio(
-        "Active Pipeline Source:",
-        ["YAHOO (Default / Free)", "FYERS (Requires Daily Token)"],
-        index=0 if current_source == "YAHOO" else 1,
-    )
-    chosen = "YAHOO" if "YAHOO" in new_source else "FYERS"
-    if chosen != current_source:
-        set_active_data_source(get_db_engine(), chosen)
-        st.sidebar.success(f"Switched ACTIVE_DATA_SOURCE to {chosen}.")
-except Exception:
-    pass
-
-st.sidebar.divider()
-st.sidebar.subheader("🔑 Fyers API Forge")
-with st.sidebar.expander("Authenticate Broker"):
-    fyers_client_id = st.text_input("App ID (client_id)").strip()
-    fyers_secret = st.text_input("Secret Key", type="password").strip()
-    if fyers_client_id and fyers_secret:
-        try:
-            from fyers_apiv3 import fyersModel
-
-            session = fyersModel.SessionModel(
-                client_id=fyers_client_id,
-                secret_key=fyers_secret,
-                redirect_uri="https://127.0.0.1",
-                response_type="code",
-                grant_type="authorization_code",
-            )
-            st.markdown(f"**1. [🔗 CLICK HERE TO LOGIN]({session.generate_authcode()})**")
-            auth_code = st.text_input("2. Paste Auth Code Here:").strip()
-            if st.button("3. Forge Master Token"):
-                session.set_token(auth_code)
-                response = session.generate_token()
-                if "access_token" in response:
-                    set_active_data_source(get_db_engine(), "FYERS")
-                    st.success("✅ Token Forged & Router Switched to FYERS!")
-                    st.caption(
-                        "v2 Security: Plaintext tokens are no longer stored in Postgres. "
-                        "Copy this token into your GitHub Secret `FYERS_ACCESS_TOKEN`:"
-                    )
-                    st.code(response["access_token"], language="text")
-                else:
-                    st.error(f"Fyers auth failed: {response}")
-        except ImportError:
-            st.warning("`fyers-apiv3` is not installed in this environment.")
-
-st.sidebar.divider()
-df = data_result[0] if data_result[0] is not None else pd.DataFrame()
-
-st.sidebar.title("🌍 Global Sentinel")
-if st.sidebar.button("🔄 Clear Oracle Cache"):
-    st.cache_data.clear()
-    st.rerun()
-
-nifty_proxy = (
-    df[df["ticker"] == "RELIANCE.NS"].iloc[0]
-    if not df.empty and "RELIANCE.NS" in df["ticker"].values
-    else None
-)
-if nifty_proxy is not None:
-    st.sidebar.metric(
-        "Nifty Health Proxy",
-        "✅ STABLE" if nifty_proxy["smart_money_daily"] == "ACCUMULATION" else "⚠️ WEAK",
-    )
-
-st.sidebar.divider()
-st.sidebar.subheader("🌐 Global Macro Radar")
-macro_data = load_global_macro_pulse()
-if macro_data:
-    for asset, data in macro_data.items():
-        st.sidebar.metric(
-            label=asset,
-            value=f"{data['value']:,.2f}",
-            delta=f"{data['delta']:.2f}%",
-            delta_color="inverse" if asset in ["USD / INR", "Crude Oil"] else "normal",
-        )
-
-
-# ==========================================
-# 5. MAIN UI (Tabs)
-# ==========================================
-st.title("⚖️ The Market Oracle")
-
-# --- 🚀 FLOATING TIME HUD ---
-if data_result[1] is not None:
-    ts_ist = data_result[1]
-    last_refresh_str = ts_ist.strftime("%d %b %Y, %I:%M %p")
-
-    minutes = ts_ist.minute
-    next_min = ((minutes // 15) + 1) * 15
-
-    if next_min >= 60:
-        valid_till_ts = ts_ist.replace(minute=0, second=0, microsecond=0) + datetime.timedelta(
-            hours=1
-        )
+        bull_pct = _safe_float(breadth_df["elite_bullish_percentage"].iloc[-1])
+        elite_bulls = int(_safe_float(breadth_df["elite_bulls"].iloc[-1]))
+        breadth_val = f"{bull_pct:.1f}%"
+        breadth_delta = f"{elite_bulls} elite bulls"
     else:
-        valid_till_ts = ts_ist.replace(minute=next_min, second=0, microsecond=0)
+        breadth_val = "—"
+        breadth_delta = "Awaiting breadth snapshot"
 
-    if valid_till_ts.hour > 15 or (valid_till_ts.hour == 15 and valid_till_ts.minute >= 30):
-        valid_till_str = "Next Trading Day 09:15 AM"
-    else:
-        valid_till_str = valid_till_ts.strftime("%d %b %Y, %I:%M %p")
-else:
-    last_refresh_str = "Awaiting Data"
-    valid_till_str = "Awaiting Data"
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        "Combined Equity",
+        _format_inr(combined["equity"]),
+        f"{combined['ret_pct']:+.2f}% vs seed",
+    )
+    k2.metric("Closed Win Rate", win_value, win_delta, delta_color="off")
+    k3.metric(
+        "Open Exposure",
+        _format_inr(combined["invested"]),
+        f"{int(combined['open_count'])} open · unrealised {_format_inr(combined['unrealized'])}",
+        delta_color="normal" if combined["unrealized"] >= 0 else "inverse",
+    )
+    k4.metric("Elite Bullish Breadth", breadth_val, breadth_delta, delta_color="off")
 
-st.markdown(
-    f"""
-    <div style="position: absolute; top: -45px; right: 0px; text-align: right; font-size: 13px;
-                color: #a0a0a0; background-color: #161b22; padding: 8px 15px; border-radius: 8px;
-                border: 1px solid #30363d; z-index: 100; box-shadow: 0 4px 6px rgba(0,0,0,0.3);">
-        <span style="color:#E0E0E0;">🔄 <b>Last Refresh:</b></span> {last_refresh_str}<br>
-        <span style="color:#26A69A;">⏳ <b>Valid Till:</b></span> {valid_till_str}
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    [
-        "📊 The Screener",
-        "📈 The X-Ray Sandbox",
-        "⚡ Intraday Ledger",
-        "🏛️ Macro Ledger",
-        "🎯 ETF Sniper Radar",
-    ]
-)
-
-# ------------------------------------------
-# TAB 1: THE SCREENER
-# ------------------------------------------
-with tab1:
-    st.subheader("🏆 The Oracle's True Win Rate")
-    try:
-        ledger_df = load_ledger_scoreboard()
-        if (
-            ledger_df is not None
-            and not ledger_df.empty
-            and ledger_df["total_signals"].iloc[0] > 0
-        ):
-            total_sig = ledger_df["total_signals"].iloc[0]
-            total_wins = ledger_df["total_wins"].iloc[0]
-            avg_ret = ledger_df["average_return"].iloc[0]
-            st.metric(
-                label=f"System Accuracy ({total_sig} Settled Trades)",
-                value=f"{(total_wins / total_sig) * 100:.1f}%",
-                delta=f"Avg Return: {avg_ret}%",
+    chart_col, breadth_col = st.columns([1.45, 1.0])
+    with chart_col:
+        st.markdown('<div class="oracle-section-label">Cumulative Return Curve</div>', True)
+        pnl_curve_df = fetch_pnl_curve_df()
+        if not pnl_curve_df.empty:
+            curve = pnl_curve_df.copy()
+            curve["return_pct"] = (
+                pd.to_numeric(curve["cumulative_realized_pnl"], errors="coerce")
+                / pd.to_numeric(curve["starting_capital"], errors="coerce").replace(0, pd.NA)
+                * 100.0
+            ).fillna(0.0)
+            curve["Strategy"] = curve["strategy_timeframe"].map(
+                {"1d": "Macro (1D)", "15m": "Intraday (15m)"}
             )
+            fig_eq = px.line(
+                curve,
+                x="trade_date_ist",
+                y="return_pct",
+                color="Strategy",
+                markers=True,
+                color_discrete_map={
+                    "Macro (1D)": active_palette["accent"],
+                    "Intraday (15m)": active_palette["pos"],
+                },
+                labels={"trade_date_ist": "Date (IST)", "return_pct": "Net Return (%)"},
+            )
+            _apply_plotly_theme(fig_eq, active_palette, height=300)
+            st.plotly_chart(fig_eq, use_container_width=True)
         else:
-            st.info("📊 Forward-Testing Engine Active. Awaiting first settlements...")
-    except Exception as e:
-        st.warning(f"Ledger Database Offline. Error: {e}")
+            st.info("No closed trades recorded yet. Cumulative return curve starts on first exit.")
 
-    st.divider()
-    if df.empty:
-        st.warning(
-            "⚠️ Screener vault (`gold.gold_screener_latest`) is empty or initializing. "
-            "Check your DB ingestion pipelines."
-        )
-    else:
-        signal_type = st.radio(
-            "⚔️ **SIGNAL SELECTION:**",
-            ["BUY (The Rebound)", "SELL (The Collapse)"],
-            horizontal=True,
-        )
-        is_buy = "BUY" in signal_type
-        st.subheader("🔥 THE ELITE BULLS" if is_buy else "💀 THE FALLEN")
-        top_10 = (
-            df[df["trend_15m"] == ("BULLISH" if is_buy else "BEARISH")]
-            .sort_values(by="stochrsi_15m", ascending=is_buy)
-            .head(10)
-        )
-        if not top_10.empty:
-            cols = st.columns(5)
-            for idx, (_, row) in enumerate(top_10.iterrows()):
-                cols[idx % 5].metric(
-                    label=row["ticker"],
-                    value=f"₹{row['latest_close']}",
-                    delta="REBOUND" if is_buy else "COLLAPSE",
-                    delta_color="normal" if is_buy else "inverse",
+    with breadth_col:
+        st.markdown('<div class="oracle-section-label">Market Breadth (30D)</div>', True)
+        if not breadth_df.empty:
+            b_plot = breadth_df.copy()
+            b_plot["ts_ist"] = (
+                pd.to_datetime(b_plot["snapshot_ts"], utc=True)
+                .dt.tz_convert(IST)
+                .dt.tz_localize(None)
+            )
+            fig_b = go.Figure()
+            fig_b.add_trace(
+                go.Scatter(
+                    x=b_plot["ts_ist"],
+                    y=b_plot["elite_bullish_percentage"],
+                    name="Elite Bull %",
+                    line=dict(color=active_palette["pos"], width=2),
                 )
+            )
+            fig_b.add_trace(
+                go.Scatter(
+                    x=b_plot["ts_ist"],
+                    y=b_plot["terminal_bearish_percentage"],
+                    name="Terminal Bear %",
+                    line=dict(color=active_palette["neg"], width=2),
+                )
+            )
+            _apply_plotly_theme(fig_b, active_palette, height=300)
+            fig_b.update_yaxes(title_text="% of Universe")
+            st.plotly_chart(fig_b, use_container_width=True)
+        else:
+            st.info("Breadth history is empty until the first intraday Lambda snapshot runs.")
+
+    st.markdown('<hr class="oracle-divider">', unsafe_allow_html=True)
+
+    # Benchmark readout using NIFTYBEES.NS (replaces hardcoded RELIANCE.NS proxy)
+    bench_row = (
+        screener_df[screener_df["ticker"] == BENCHMARK_TICKER]
+        if not screener_df.empty
+        else pd.DataFrame()
+    )
+    if not bench_row.empty:
+        br = bench_row.iloc[0]
+        regime = "Accumulation (NVI Bullish)" if bool(br["nvi_bullish"]) else "Distribution"
+        rsi_txt = f"{_safe_float(br['rsi_14_1d']):.1f}"
+        st.caption(
+            f"Benchmark ({BENCHMARK_TICKER}): LTP {_format_inr(_safe_float(br['ltp']))} "
+            f"| Regime: {regime} | Daily RSI(14): {rsi_txt} | Action: {br['action_tag']}"
+        )
+
+    left_tbl, right_tbl = st.columns(2)
+    with left_tbl:
+        st.markdown('<div class="oracle-section-label">Top Macro Setups (1D)</div>', True)
+        if not screener_df.empty:
+            top_m = screener_df.head(8)[
+                ["ticker", "ltp", "buy_long_term_score", "action_tag", "rsi_14_1d"]
+            ].copy()
             st.dataframe(
-                top_10[
-                    [
-                        "ticker",
-                        "latest_close",
-                        "stochrsi_15m",
-                        "smart_money_daily",
-                        "trend_15m",
-                    ]
-                ],
+                top_m,
                 use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "ticker": "Ticker",
+                    "ltp": st.column_config.NumberColumn("LTP", format="₹%.2f"),
+                    "buy_long_term_score": st.column_config.ProgressColumn(
+                        "Score", min_value=0, max_value=100, format="%d"
+                    ),
+                    "action_tag": "Status",
+                    "rsi_14_1d": st.column_config.NumberColumn("RSI 14", format="%.1f"),
+                },
             )
         else:
-            st.error("### 🚫 NO TRADE ZONE")
+            st.info("gold.gold_screener_latest is currently empty.")
 
-        st.divider()
-        search_query = st.text_input("🔍 Search Stock Symbol", "").upper()
-        display_cols = [
-            "ticker",
-            "latest_close",
-            "stochrsi_15m",
-            "smart_money_daily",
-            "trend_15m",
-        ]
-        st.dataframe(
-            df[df["ticker"].str.contains(search_query, na=False)][display_cols]
-            if search_query
-            else df[display_cols],
-            use_container_width=True,
-            height=400,
-        )
+    with right_tbl:
+        st.markdown('<div class="oracle-section-label">Top Intraday Setups (15m)</div>', True)
+        if not radar_df.empty:
+            top_i = radar_df.head(8)[
+                ["ticker", "ltp", "buy_intraday_score", "radar_status", "pct_from_vwap"]
+            ].copy()
+            st.dataframe(
+                top_i,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "ticker": "Ticker",
+                    "ltp": st.column_config.NumberColumn("LTP", format="₹%.2f"),
+                    "buy_intraday_score": st.column_config.ProgressColumn(
+                        "Score", min_value=0, max_value=100, format="%d"
+                    ),
+                    "radar_status": "Status",
+                    "pct_from_vwap": st.column_config.NumberColumn("vs VWAP", format="%.2f%%"),
+                },
+            )
+        else:
+            st.info("gold.gold_intraday_radar is currently empty.")
 
-# ------------------------------------------
-# TAB 2: THE X-RAY SANDBOX
-# ------------------------------------------
-with tab2:
-    st.subheader("🔬 Institutional Indicator X-Ray")
-    ctrl_col1, ctrl_col2 = st.columns([2, 1])
-    with ctrl_col1:
-        target_ticker = st.selectbox(
-            "Select Asset to Analyze:",
-            df["ticker"].sort_values().unique() if not df.empty else [],
-        )
-    with ctrl_col2:
-        tf_choice = st.radio(
-            "Lens (Timeframe):",
-            ["15m (Intraday)", "1h (Swing)", "1d (Macro)"],
+
+# ==========================================
+# 5. PAGE: SCREENER (UNIFIED EQUITIES + ETFs)
+# ==========================================
+elif page == "Screener":
+    st.markdown('<div class="oracle-section-label">Signal Screener</div>', True)
+
+    f1, f2, f3, f4 = st.columns([1.4, 1.2, 1.4, 2.0])
+    with f1:
+        strategy = st.radio(
+            "Strategy",
+            ["Macro (1D)", "Intraday (15m)"],
             horizontal=True,
+            label_visibility="collapsed",
         )
-        target_timeframe = {
-            "15m (Intraday)": "15m",
-            "1h (Swing)": "1h",
-            "1d (Macro)": "1d",
-        }[tf_choice]
+    with f2:
+        universe_filter = st.selectbox(
+            "Universe",
+            ["All Instruments", "Equities Only", "ETFs Only"],
+            label_visibility="collapsed",
+        )
 
-    if target_ticker:
-        chart_df = load_silver_history(target_ticker, target_timeframe)
-        if not chart_df.empty:
-            chart_df["rsi_2_over"] = chart_df["rsi_2"].clip(lower=75)
-            chart_df["rsi_2_under"] = chart_df["rsi_2"].clip(upper=20)
-            fmt = "%b %d, %Y" if target_timeframe == "1d" else "%b %d, %H:%M"
+    is_macro = strategy == "Macro (1D)"
+    base_df = screener_df.copy() if is_macro else radar_df.copy()
+    status_col = "action_tag" if is_macro else "radar_status"
+    score_col = "buy_long_term_score" if is_macro else "buy_intraday_score"
+
+    status_options = ["All Statuses"]
+    if not base_df.empty and status_col in base_df.columns:
+        status_options += sorted(base_df[status_col].dropna().unique().tolist())
+
+    with f3:
+        status_filter = st.selectbox(
+            "Status",
+            status_options,
+            label_visibility="collapsed",
+        )
+    with f4:
+        search = st.text_input(
+            "Search ticker",
+            placeholder="Filter symbol (e.g. TCS, NIFTYBEES)...",
+            label_visibility="collapsed",
+        ).strip().upper()
+
+    if base_df.empty:
+        st.info("No rows available in the selected Gold mart yet. Run the pipeline to hydrate.")
+    else:
+        total_n = len(base_df)
+        if universe_filter == "Equities Only":
+            base_df = base_df[~base_df["ticker"].apply(_is_etf)]
+        elif universe_filter == "ETFs Only":
+            base_df = base_df[base_df["ticker"].apply(_is_etf)]
+
+        if status_filter != "All Statuses":
+            base_df = base_df[base_df[status_col] == status_filter]
+        if search:
+            base_df = base_df[base_df["ticker"].str.contains(search, na=False)]
+
+        pen_display = macro_penalty if is_macro else (macro_penalty // 2)
+        st.caption(
+            f"Showing {len(base_df)} of {total_n} instruments "
+            f"| Applied Macro Shield penalty: -{pen_display} pts"
+        )
+
+        if is_macro:
+            cols = [
+                "ticker",
+                "ltp",
+                score_col,
+                status_col,
+                "nvi_bullish",
+                "macd_bullish_1d",
+                "rsi_14_1d",
+                "stochrsi_k_1d",
+                "pct_from_vwap",
+            ]
+            st.dataframe(
+                base_df[[c for c in cols if c in base_df.columns]],
+                use_container_width=True,
+                hide_index=True,
+                height=580,
+                column_config={
+                    "ticker": "Ticker",
+                    "ltp": st.column_config.NumberColumn("LTP", format="₹%.2f"),
+                    score_col: st.column_config.ProgressColumn(
+                        "Score", min_value=0, max_value=100, format="%d"
+                    ),
+                    status_col: "Action",
+                    "nvi_bullish": "NVI Bull",
+                    "macd_bullish_1d": "MACD Bull",
+                    "rsi_14_1d": st.column_config.NumberColumn("RSI 14", format="%.1f"),
+                    "stochrsi_k_1d": st.column_config.NumberColumn("Stoch %K", format="%.1f"),
+                    "pct_from_vwap": st.column_config.NumberColumn("vs VWAP", format="%.2f%%"),
+                },
+            )
+        else:
+            cols = [
+                "ticker",
+                "ltp",
+                "vwap",
+                "pct_from_vwap",
+                score_col,
+                status_col,
+                "above_vwap",
+                "rsi_14",
+                "rsi_2",
+                "stochrsi_k",
+            ]
+            st.dataframe(
+                base_df[[c for c in cols if c in base_df.columns]],
+                use_container_width=True,
+                hide_index=True,
+                height=580,
+                column_config={
+                    "ticker": "Ticker",
+                    "ltp": st.column_config.NumberColumn("LTP", format="₹%.2f"),
+                    "vwap": st.column_config.NumberColumn("VWAP", format="₹%.2f"),
+                    "pct_from_vwap": st.column_config.NumberColumn("vs VWAP", format="%.2f%%"),
+                    score_col: st.column_config.ProgressColumn(
+                        "Score", min_value=0, max_value=100, format="%d"
+                    ),
+                    status_col: "Radar Status",
+                    "above_vwap": "Above VWAP",
+                    "rsi_14": st.column_config.NumberColumn("RSI 14", format="%.1f"),
+                    "rsi_2": st.column_config.NumberColumn("RSI 2", format="%.1f"),
+                    "stochrsi_k": st.column_config.NumberColumn("Stoch %K", format="%.1f"),
+                },
+            )
+
+
+# ==========================================
+# 6. PAGE: CHARTS (DYNAMIC PANES + SCORE BREAKDOWN)
+# ==========================================
+elif page == "Charts":
+    all_tickers = (
+        sorted(screener_df["ticker"].dropna().unique().tolist())
+        if not screener_df.empty
+        else (
+            sorted(radar_df["ticker"].dropna().unique().tolist())
+            if not radar_df.empty
+            else []
+        )
+    )
+    if not all_tickers:
+        st.info("No tickers available yet. Run Bronze, Silver, and dbt models first.")
+    else:
+        default_idx = all_tickers.index(BENCHMARK_TICKER) if BENCHMARK_TICKER in all_tickers else 0
+        c_tkr, c_tf, c_panes, c_vwap = st.columns([2.0, 1.5, 3.5, 1.0], vertical_alignment="bottom")
+        with c_tkr:
+            selected_ticker = st.selectbox("Instrument", all_tickers, index=default_idx)
+        with c_tf:
+            tf = st.radio("Timeframe", ["15m", "1h", "1d"], horizontal=True, index=2)
+        with c_panes:
+            available_panes = ["MACD", "RSI (14)", "RSI (2)", "StochRSI"]
+            if tf == "1d":
+                available_panes.append("NVI")
+            default_panes = ["MACD", "RSI (14)", "NVI"] if tf == "1d" else ["MACD", "RSI (14)"]
+            active_panes = st.multiselect(
+                "Indicator panes",
+                options=available_panes,
+                default=default_panes,
+            )
+        with c_vwap:
+            show_vwap = st.checkbox("VWAP", value=(tf != "1d"), disabled=(tf == "1d"))
+
+        # Inline Omni-Matrix score breakdown
+        pills: list[str] = []
+        if tf == "1d" and not screener_df.empty:
+            sr = screener_df[screener_df["ticker"] == selected_ticker]
+            if not sr.empty:
+                r = sr.iloc[0]
+                rs_ok = _safe_float(r.get("rs_nifty_15m")) > _safe_float(r.get("rs_nifty_1d"))
+                items = [
+                    ("NVI Trend", 40 if bool(r.get("nvi_bullish")) else 0),
+                    ("RSI 14 > 50", 20 if _safe_float(r.get("rsi_14_1d")) > 50 else 0),
+                    ("MACD Bull", 20 if bool(r.get("macd_bullish_1d")) else 0),
+                    ("RS 15m > 1D", 20 if rs_ok else 0),
+                ]
+                for lbl, pts in items:
+                    dot = "dot-pos" if pts > 0 else "dot-muted"
+                    pills.append(
+                        f'<span class="oracle-pill"><span class="{dot}"></span>'
+                        f"{lbl}: <strong>+{pts}</strong></span>"
+                    )
+                pen = int(_safe_float(r.get("macro_toxicity_penalty"), 0))
+                tot = int(_safe_float(r.get("buy_long_term_score"), 0))
+                pills.append(
+                    f'<span class="oracle-pill">Shield: <strong>-{pen}</strong></span>'
+                )
+                pills.append(
+                    f'<span class="oracle-pill">1D Score: <strong>{tot}/100</strong></span>'
+                )
+        elif tf != "1d" and not radar_df.empty:
+            rr = radar_df[radar_df["ticker"] == selected_ticker]
+            if not rr.empty:
+                r = rr.iloc[0]
+                pullback_ok = (
+                    _safe_float(r.get("min_rsi_2_4bar"), 100) < 15
+                    and _safe_float(r.get("min_stoch_k_4bar"), 100) < 20
+                )
+                macd_ok = _safe_float(r.get("macd_black")) > _safe_float(r.get("macd_red"))
+                items = [
+                    ("1D NVI", 10 if bool(r.get("nvi_bullish_1d")) else 0),
+                    ("MACD Bull", 20 if macd_ok else 0),
+                    ("RSI 14 > 45", 20 if _safe_float(r.get("rsi_14")) > 45 else 0),
+                    ("4-Bar Pullback", 20 if pullback_ok else 0),
+                    ("Above VWAP", 30 if bool(r.get("above_vwap")) else 0),
+                ]
+                for lbl, pts in items:
+                    dot = "dot-pos" if pts > 0 else "dot-muted"
+                    pills.append(
+                        f'<span class="oracle-pill"><span class="{dot}"></span>'
+                        f"{lbl}: <strong>+{pts}</strong></span>"
+                    )
+                pen = int(_safe_float(r.get("macro_toxicity_penalty"), 0)) // 2
+                tot = int(_safe_float(r.get("buy_intraday_score"), 0))
+                pills.append(
+                    f'<span class="oracle-pill">Shield: <strong>-{pen}</strong></span>'
+                )
+                pills.append(
+                    f'<span class="oracle-pill">15m Score: <strong>{tot}/100</strong></span>'
+                )
+        if pills:
+            st.markdown(
+                f'<div class="oracle-score-strip">{"".join(pills)}</div>',
+                unsafe_allow_html=True,
+            )
+
+        chart_df = fetch_ohlc_silver_history(selected_ticker, tf)
+        if chart_df.empty:
+            st.warning("OHLC history is still warming up for this instrument/timeframe.")
+        else:
+            fmt = "%b %d, %Y" if tf == "1d" else "%b %d, %H:%M"
             chart_df["display_time"] = chart_df["datetime"].dt.strftime(fmt)
 
+            pane_count = 1 + len(active_panes)
+            price_weight = 0.50 if len(active_panes) <= 2 else 0.36
+            other_weight = (1.0 - price_weight) / len(active_panes) if active_panes else 0.0
+            row_heights = [price_weight] + [other_weight] * len(active_panes)
+            titles = [f"{selected_ticker} ({tf.upper()})"] + active_panes
+
             fig = make_subplots(
-                rows=6,
+                rows=pane_count,
                 cols=1,
                 shared_xaxes=True,
-                vertical_spacing=0.03,
-                row_heights=[0.25, 0.15, 0.15, 0.15, 0.15, 0.15],
-                subplot_titles=(
-                    f"{target_ticker} - Close Price",
-                    "MACD",
-                    "RSI (2)",
-                    "Stochastic RSI",
-                    "RSI (14)",
-                    "NVI",
-                ),
+                vertical_spacing=0.04,
+                row_heights=row_heights,
+                subplot_titles=titles,
             )
             fig.add_trace(
                 go.Candlestick(
@@ -829,107 +1252,121 @@ with tab2:
                     low=chart_df["low"],
                     close=chart_df["close"],
                     name="Price",
-                    increasing_line_color="#26A69A",
-                    decreasing_line_color="#EF5350",
+                    increasing_line_color=active_palette["pos"],
+                    decreasing_line_color=active_palette["neg"],
                 ),
                 row=1,
                 col=1,
             )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["macd_black"],
-                    name="MACD Line",
-                    line=dict(color="white", width=1.5),
-                ),
-                row=2,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["macd_red"],
-                    name="Signal Line",
-                    line=dict(color="red", width=1.5),
-                ),
-                row=2,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["rsi_2"],
-                    name="RSI(2)",
-                    line=dict(color="#FFA500", width=1.5),
-                ),
-                row=3,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["stochrsi_k"],
-                    name="%K Line (Blue)",
-                    line=dict(color="#0055FF", width=1.5),
-                ),
-                row=4,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["stochrsi_d"],
-                    name="%D Line (Orange)",
-                    line=dict(color="#FF9900", width=1.2, dash="dot"),
-                ),
-                row=4,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["rsi_14"],
-                    name="RSI(14)",
-                    line=dict(color="#E0E0E0", width=1.5),
-                ),
-                row=5,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["nvi_black"],
-                    name="NVI Raw",
-                    line=dict(color="white", width=1.5),
-                ),
-                row=6,
-                col=1,
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=chart_df["display_time"],
-                    y=chart_df["nvi_red"],
-                    name="NVI EMA(255)",
-                    line=dict(color="#FF3333", width=1.5),
-                ),
-                row=6,
-                col=1,
-            )
+            if show_vwap and tf != "1d" and chart_df["vwap"].notna().any():
+                fig.add_trace(
+                    go.Scatter(
+                        x=chart_df["display_time"],
+                        y=chart_df["vwap"],
+                        name="VWAP",
+                        line=dict(color=active_palette["accent"], width=1.6),
+                    ),
+                    row=1,
+                    col=1,
+                )
 
-            fig.update_layout(
-                height=1200,
-                template="plotly_dark",
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
-                showlegend=False,
-                margin=dict(l=0, r=90, t=30, b=0),
-                dragmode="pan",
-                xaxis_rangeslider_visible=False,
-            )
+            for idx, pane_name in enumerate(active_panes, start=2):
+                if pane_name == "MACD":
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["macd_black"],
+                            name="MACD",
+                            line=dict(color=active_palette["text"], width=1.4),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["macd_red"],
+                            name="Signal",
+                            line=dict(color=active_palette["neg"], width=1.3),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+                elif pane_name == "RSI (14)":
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["rsi_14"],
+                            name="RSI 14",
+                            line=dict(color=active_palette["accent"], width=1.5),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+                    fig.add_hline(y=70, line_dash="dot", line_color=active_palette["neg"], row=idx)
+                    fig.add_hline(y=30, line_dash="dot", line_color=active_palette["pos"], row=idx)
+                elif pane_name == "RSI (2)":
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["rsi_2"],
+                            name="RSI 2",
+                            line=dict(color=active_palette["warn"], width=1.5),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+                    fig.add_hline(y=15, line_dash="dot", line_color=active_palette["pos"], row=idx)
+                elif pane_name == "StochRSI":
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["stochrsi_k"],
+                            name="%K",
+                            line=dict(color=active_palette["accent"], width=1.4),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["stochrsi_d"],
+                            name="%D",
+                            line=dict(color=active_palette["warn"], width=1.2, dash="dot"),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+                elif pane_name == "NVI":
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["nvi_black"],
+                            name="NVI",
+                            line=dict(color=active_palette["text"], width=1.5),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=chart_df["display_time"],
+                            y=chart_df["nvi_red"],
+                            name="NVI EMA(255)",
+                            line=dict(color=active_palette["neg"], width=1.4),
+                        ),
+                        row=idx,
+                        col=1,
+                    )
+
+            total_height = 460 + (175 * len(active_panes))
+            _apply_plotly_theme(fig, active_palette, height=total_height)
+            fig.update_layout(showlegend=False, xaxis_rangeslider_visible=False)
             fig.update_xaxes(
                 type="category",
-                nticks=12,
-                tickangle=-45,
+                nticks=10,
+                tickangle=-35,
                 categoryorder="array",
                 categoryarray=chart_df["display_time"],
             )
@@ -938,355 +1375,408 @@ with tab2:
                 use_container_width=True,
                 config={"scrollZoom": False, "displayModeBar": False},
             )
+
+
+# ==========================================
+# 7. PAGE: PORTFOLIO (MERGED 1D + 15m)
+# ==========================================
+elif page == "Portfolio":
+    st.markdown('<div class="oracle-section-label">Portfolio & Execution Ledger</div>', True)
+    p_left, p_right = st.columns([2.2, 1.5])
+    with p_left:
+        scope_label = st.radio(
+            "Strategy scope",
+            ["All Strategies", "Macro (1D)", "Intraday (15m)"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+    with p_right:
+        lookback_label = st.radio(
+            "History lookback",
+            ["7D", "30D", "All"],
+            horizontal=True,
+            index=1,
+            label_visibility="collapsed",
+        )
+
+    scope_key = {"All Strategies": "all", "Macro (1D)": "1d", "Intraday (15m)": "15m"}[scope_label]
+    wallet = compute_wallet_summary(cfg_map, closed_df, portfolio_df, scope=scope_key)
+
+    w1, w2, w3, w4, w5 = st.columns(5)
+    w1.metric("Total Equity", _format_inr(wallet["equity"]), f"{wallet['ret_pct']:+.2f}%")
+    w2.metric("Available Cash", _format_inr(wallet["cash"]))
+    w3.metric("Invested Capital", _format_inr(wallet["invested"]))
+    w4.metric(
+        "Unrealised P&L",
+        _format_inr(wallet["unrealized"]),
+        delta_color="normal" if wallet["unrealized"] >= 0 else "inverse",
+    )
+    w5.metric("Realised P&L (Net)", _format_inr(wallet["realized"]))
+
+    st.markdown('<hr class="oracle-divider">', unsafe_allow_html=True)
+
+    sub_open, sub_today, sub_hist, sub_curve = st.tabs(
+        ["Open Positions", "Today's Orders", "Trade History", "Equity Curve"]
+    )
+
+    with sub_open:
+        if portfolio_df.empty:
+            st.info("No active open positions.")
         else:
-            st.warning("Historical data is still warming up for this asset.")
-
-# ------------------------------------------
-# TAB 3: INTRADAY LEDGER (15m)
-# ------------------------------------------
-with tab3:
-    st.subheader("⚡ Intraday Command Center")
-
-    try:
-        w_id = load_wallet_metrics("15m")
-        seed_capital_id = w_id["seed_capital"]
-        realized_pnl_id = w_id["realized_pnl"]
-        invested_capital_id = w_id["invested_capital"]
-        unrealized_pnl_id = w_id["unrealized_pnl"]
-
-        current_equity_id = seed_capital_id + realized_pnl_id + unrealized_pnl_id
-        available_cash_id = (seed_capital_id + realized_pnl_id) - invested_capital_id
-        total_growth_pct_id = (
-            ((current_equity_id - seed_capital_id) / seed_capital_id) * 100
-            if seed_capital_id > 0
-            else 0.0
-        )
-
-        st.markdown(
-            "<style>.big-font {font-size:30px !important; font-weight: bold; color: #E0E0E0;}</style>",
-            unsafe_allow_html=True,
-        )
-
-        id_c1, id_c2, id_c3, id_c4, id_c5 = st.columns(5)
-        id_c1.metric(
-            label="💰 Total Intraday Equity",
-            value=f"₹{current_equity_id:,.2f}",
-            delta=f"{total_growth_pct_id:.2f}% Net Return",
-        )
-        id_c2.metric(label="💵 Available Cash", value=f"₹{available_cash_id:,.2f}")
-        id_c3.metric(label="🔒 Invested Capital", value=f"₹{invested_capital_id:,.2f}")
-        id_c4.metric(
-            label="📈 Live Unrealized PNL",
-            value=f"₹{unrealized_pnl_id:,.2f}",
-            delta="Fluctuating",
-            delta_color="off",
-        )
-        id_c5.metric(label="💸 Net Realized Profit", value=f"₹{realized_pnl_id:,.2f}")
-        st.divider()
-
-        with st.expander("🏦 Manage Intraday Capital Wallet"):
-            col_a_id, col_b_id = st.columns([3, 1])
-            with col_a_id:
-                new_capital_id = st.number_input(
-                    "Update Intraday Seed Capital (₹)",
-                    min_value=10000,
-                    value=int(seed_capital_id),
-                    step=10000,
+            view_open = portfolio_df.copy()
+            if scope_key != "all":
+                view_open = view_open[view_open["strategy_timeframe"] == scope_key]
+            if view_open.empty:
+                st.info(f"No open positions under {scope_label}.")
+            else:
+                view_open["entry_ist"] = (
+                    pd.to_datetime(view_open["entry_ts"], utc=True)
+                    .dt.tz_convert(IST)
+                    .dt.strftime("%d %b, %H:%M")
                 )
-            with col_b_id:
-                st.write("")
-                st.write("")
-                if st.button("Inject Intraday Capital"):
-                    try:
-                        upsert_system_config("STARTING_INTRADAY_CAPITAL", str(new_capital_id))
-                        st.success(
-                            f"✅ Intraday Capital successfully updated to ₹{new_capital_id:,.2f}"
-                        )
-                        st.cache_data.clear()
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Failed to inject capital: {e}")
+                cols = [
+                    "ticker",
+                    "strategy_timeframe",
+                    "entry_ist",
+                    "entry_price",
+                    "mark_price",
+                    "mark_source",
+                    "quantity",
+                    "allocated_capital",
+                    "unrealized_pnl",
+                    "unrealized_pnl_pct",
+                    "holding_hours",
+                ]
+                st.dataframe(
+                    view_open[[c for c in cols if c in view_open.columns]],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "ticker": "Ticker",
+                        "strategy_timeframe": "TF",
+                        "entry_ist": "Entry (IST)",
+                        "entry_price": st.column_config.NumberColumn("Entry", format="₹%.2f"),
+                        "mark_price": st.column_config.NumberColumn("Mark", format="₹%.2f"),
+                        "mark_source": "Mark Src",
+                        "quantity": "Qty",
+                        "allocated_capital": st.column_config.NumberColumn(
+                            "Allocated", format="₹%.2f"
+                        ),
+                        "unrealized_pnl": st.column_config.NumberColumn("Unrl P&L", format="₹%.2f"),
+                        "unrealized_pnl_pct": st.column_config.NumberColumn(
+                            "Unrl %", format="%.2f%%"
+                        ),
+                        "holding_hours": st.column_config.NumberColumn("Held (h)", format="%.1f"),
+                    },
+                )
 
-    except Exception as e:
-        st.warning(f"Failed to load Intraday Portfolio Metrics: {e}")
+    with sub_today:
+        today_df = fetch_today_orders_df()
+        if scope_key != "all" and not today_df.empty:
+            today_df = today_df[today_df["strategy_timeframe"] == scope_key]
+        if today_df.empty:
+            st.info("No orders entered or settled today (IST).")
+        else:
+            t_view = today_df.copy()
+            t_view["entry_ist"] = (
+                pd.to_datetime(t_view["entry_ts"], utc=True)
+                .dt.tz_convert(IST)
+                .dt.strftime("%H:%M")
+            )
+            exit_parsed = pd.to_datetime(t_view["exit_ts"], utc=True, errors="coerce")
+            t_view["exit_ist"] = exit_parsed.dt.tz_convert(IST).dt.strftime("%H:%M").fillna("Open")
+            st.dataframe(
+                t_view[
+                    [
+                        "ticker",
+                        "strategy_timeframe",
+                        "entry_signal",
+                        "exit_signal",
+                        "entry_ist",
+                        "exit_ist",
+                        "entry_price",
+                        "exit_price",
+                        "status",
+                        "pnl_percentage",
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "ticker": "Ticker",
+                    "strategy_timeframe": "TF",
+                    "entry_signal": "Entry Signal",
+                    "exit_signal": "Exit Signal",
+                    "entry_ist": "Entry",
+                    "exit_ist": "Exit",
+                    "entry_price": st.column_config.NumberColumn("Entry ₹", format="₹%.2f"),
+                    "exit_price": st.column_config.NumberColumn("Exit ₹", format="₹%.2f"),
+                    "status": "Status",
+                    "pnl_percentage": st.column_config.NumberColumn("Net %", format="%.2f%%"),
+                },
+            )
 
-    df_intra_today = load_daily_executions("15m")
-    if not df_intra_today.empty:
-        df_intra_today = df_intra_today.dropna(subset=["Execution Price"])
+    with sub_hist:
+        if closed_df.empty:
+            st.info("No settled trades recorded yet.")
+        else:
+            h_df = closed_df.copy()
+            if scope_key != "all":
+                h_df = h_df[h_df["strategy_timeframe"] == scope_key]
+            if lookback_label != "All":
+                days = 7 if lookback_label == "7D" else 30
+                cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
+                h_df = h_df[pd.to_datetime(h_df["exit_ts"], utc=True) >= cutoff]
+            if h_df.empty:
+                st.info("No settled trades in this lookback window.")
+            else:
+                h_df["exit_ist"] = (
+                    pd.to_datetime(h_df["exit_ts"], utc=True)
+                    .dt.tz_convert(IST)
+                    .dt.strftime("%d %b, %H:%M")
+                )
+                st.dataframe(
+                    h_df[
+                        [
+                            "ticker",
+                            "strategy_timeframe",
+                            "exit_ist",
+                            "entry_price",
+                            "exit_price",
+                            "quantity",
+                            "slippage_and_charges",
+                            "net_realized_pnl",
+                            "pnl_percentage",
+                            "outcome",
+                        ]
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "ticker": "Ticker",
+                        "strategy_timeframe": "TF",
+                        "exit_ist": "Closed (IST)",
+                        "entry_price": st.column_config.NumberColumn("Entry", format="₹%.2f"),
+                        "exit_price": st.column_config.NumberColumn("Exit", format="₹%.2f"),
+                        "quantity": "Qty",
+                        "slippage_and_charges": st.column_config.NumberColumn(
+                            "Charges", format="₹%.2f"
+                        ),
+                        "net_realized_pnl": st.column_config.NumberColumn(
+                            "Net P&L", format="₹%.2f"
+                        ),
+                        "pnl_percentage": st.column_config.NumberColumn("Net %", format="%.2f%%"),
+                        "outcome": "Outcome",
+                    },
+                )
 
-    intra_pnl_today = 0.00
-    if not df_intra_today.empty:
-        settled_df = df_intra_today.dropna(subset=["Exit Price"]).copy()
-        if not settled_df.empty:
-            intra_pnl_today = float(settled_df["PNL (%)"].astype(float).sum())
+    with sub_curve:
+        pnl_df = fetch_pnl_curve_df()
+        if scope_key != "all" and not pnl_df.empty:
+            pnl_df = pnl_df[pnl_df["strategy_timeframe"] == scope_key]
+        if lookback_label != "All" and not pnl_df.empty:
+            days = 7 if lookback_label == "7D" else 30
+            cutoff_date = (datetime.datetime.now(IST) - datetime.timedelta(days=days)).date()
+            pnl_df = pnl_df[pd.to_datetime(pnl_df["trade_date_ist"]).dt.date >= cutoff_date]
+        if pnl_df.empty:
+            st.info("No realised daily P&L records in this window yet.")
+        else:
+            p_plot = pnl_df.copy()
+            p_plot["Strategy"] = p_plot["strategy_timeframe"].map(
+                {"1d": "Macro (1D)", "15m": "Intraday (15m)"}
+            )
+            fig_c = px.line(
+                p_plot,
+                x="trade_date_ist",
+                y="ending_equity",
+                color="Strategy",
+                markers=True,
+                color_discrete_map={
+                    "Macro (1D)": active_palette["accent"],
+                    "Intraday (15m)": active_palette["pos"],
+                },
+                labels={"trade_date_ist": "Date (IST)", "ending_equity": "Equity (INR)"},
+            )
+            _apply_plotly_theme(fig_c, active_palette, height=340)
+            st.plotly_chart(fig_c, use_container_width=True)
 
-    df_intra_portfolio = load_active_portfolio("15m")
-    intra_avg_pnl = (
-        float(df_intra_portfolio["Unrealized PNL (%)"].mean())
-        if not df_intra_portfolio.empty
-        else 0.00
+
+# ==========================================
+# 8. PAGE: SYSTEM (PIPELINE HEALTH + GATED ADMIN)
+# ==========================================
+elif page == "System":
+    st.markdown('<div class="oracle-section-label">Lakehouse Architecture</div>', True)
+    st.markdown(
+        '<div class="oracle-arch-row">'
+        '<div class="oracle-arch-card">'
+        '<div class="oracle-arch-step">Layer 1 · Bronze</div>'
+        '<div class="oracle-arch-title">Raw OHLCV Ingestion</div>'
+        '<div class="oracle-arch-desc">'
+        "Yahoo / Fyers adapters, UTC TIMESTAMPTZ normalization, corporate-action split healing."
+        "</div></div>"
+        '<div class="oracle-arch-card">'
+        '<div class="oracle-arch-step">Layer 2 · Silver</div>'
+        '<div class="oracle-arch-title">Indicator Engines</div>'
+        '<div class="oracle-arch-desc">'
+        "PySpark 1D macro engine (staging merge) + AWS Lambda 15m sniper with Macro Shield."
+        "</div></div>"
+        '<div class="oracle-arch-card">'
+        '<div class="oracle-arch-step">Layer 3 · Gold</div>'
+        '<div class="oracle-arch-title">dbt-core Serving Marts</div>'
+        '<div class="oracle-arch-desc">'
+        "Screener, Intraday Radar, Portfolio, and Daily P&L Curve validated with dbt tests."
+        "</div></div>"
+        '<div class="oracle-arch-card">'
+        '<div class="oracle-arch-step">Layer 4 · Ops</div>'
+        '<div class="oracle-arch-title">Audit & DQ Telemetry</div>'
+        '<div class="oracle-arch-desc">'
+        "Row-level OHLC invariant quarantines, freshness gates, and JSONB run history."
+        "</div></div>"
+        "</div>",
+        unsafe_allow_html=True,
     )
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Today's Executions", len(df_intra_today))
-    c2.metric("Today's Settled PNL", f"{intra_pnl_today:.2f}%", delta=f"{intra_pnl_today:.2f}%")
-    c3.metric("Open Intraday Positions", len(df_intra_portfolio))
-    c4.metric(
-        "Avg Unrealized PNL",
-        f"{intra_avg_pnl:.2f}%",
-        delta="Profitable" if intra_avg_pnl > 0 else "Drawdown",
-        delta_color="normal" if intra_avg_pnl > 0 else "inverse",
-    )
-    st.divider()
-
-    st.markdown("### 📡 Live Signal Radar")
-    df_live_signals = load_live_intraday_signals()
-    if not df_live_signals.empty:
-        st.dataframe(
-            df_live_signals.style.map(
-                lambda val: (
-                    "background-color: rgba(9, 171, 59, 0.2); color: #09ab3b; font-weight: bold;"
-                    if "BOUGHT" in str(val).upper()
-                    else "background-color: rgba(255, 75, 75, 0.2); color: #ff4b4b; font-weight: bold;"
-                    if "LOCK" in str(val).upper() or "TRIGGERED" in str(val).upper()
-                    else "color: #FFA500; font-weight: bold;"
-                    if "HEATING" in str(val).upper()
-                    else "color: gray;"
-                ),
-                subset=["Signal Status"],
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
+    runs_df = fetch_pipeline_health_df(limit=40)
+    if runs_df.empty:
+        st.info("No execution telemetry found in ops.pipeline_runs yet.")
     else:
-        st.info("Radar is quiet.")
-    st.divider()
+        total_runs = len(runs_df)
+        ok_runs = int((runs_df["status"] == "SUCCESS").sum())
+        success_rate = (ok_runs / total_runs * 100.0) if total_runs else 0.0
+        warning_lists = runs_df["dq_warnings"].apply(_parse_dq_warnings)
+        dq_events = int(warning_lists.apply(len).sum())
+        latest_status = str(runs_df["status"].iloc[0])
+        latest_job = str(runs_df["job_name"].iloc[0])
 
-    st.markdown("### 🟢 Active Open Intraday")
-    if not df_intra_portfolio.empty:
-        st.dataframe(
-            df_intra_portfolio.style.map(
-                lambda val: (
-                    f"color: {'#26A69A' if val > 0 else '#EF5350' if val < 0 else 'gray'}; "
-                    "font-weight: bold;"
-                ),
-                subset=["Unrealized PNL (%)"],
-            ),
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Invested Amount": st.column_config.NumberColumn("Invested Amount", format="₹%.2f"),
-                "Avg Entry Price": st.column_config.NumberColumn("Avg Entry Price", format="₹%.2f"),
-                "Current Price": st.column_config.NumberColumn("Current Price", format="₹%.2f"),
-            },
-        )
-    else:
-        st.info("No active open intraday positions.")
-    st.divider()
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Latest Run", latest_status, latest_job, delta_color="off")
+        s2.metric("Recent Runs", str(total_runs), f"{ok_runs} succeeded", delta_color="off")
+        s3.metric("Success Rate", f"{success_rate:.1f}%")
+        s4.metric("DQ Warning Events", str(dq_events), "Quarantined & logged", delta_color="off")
 
-    st.markdown("### 📋 Today's Order Book")
-    if not df_intra_today.empty:
+        r_view = runs_df.copy()
+        started_utc = pd.to_datetime(r_view["started_at"], utc=True, errors="coerce")
+        finished_utc = pd.to_datetime(r_view["finished_at"], utc=True, errors="coerce")
+        r_view["started_ist"] = started_utc.dt.tz_convert(IST).dt.strftime("%d %b, %H:%M")
+        r_view["duration_s"] = (finished_utc - started_utc).dt.total_seconds().round(1)
+        r_view["dq_count"] = warning_lists.apply(len)
+
+        st.markdown('<div class="oracle-section-label">Recent Pipeline Runs</div>', True)
         st.dataframe(
-            df_intra_today[
+            r_view[
                 [
-                    "Ticker",
-                    "Action",
-                    "Execution Price",
-                    "Exit Price",
-                    "Execution Time",
-                    "Exit Time",
-                    "Status",
-                    "PNL (%)",
+                    "run_id",
+                    "job_name",
+                    "timeframe",
+                    "status",
+                    "started_ist",
+                    "duration_s",
+                    "rows_read",
+                    "rows_written",
+                    "dq_count",
+                    "error_message",
                 ]
             ],
             use_container_width=True,
             hide_index=True,
-        )
-    else:
-        st.info("No intraday actions executed yet today.")
-    st.divider()
-
-    st.markdown("### 📈 Weekly Performance Curve")
-    df_intra_weekly = load_period_performance("15m", 7)
-    if not df_intra_weekly.empty:
-        df_intra_weekly["Cumulative Growth (%)"] = df_intra_weekly["Daily PNL (%)"].cumsum()
-        st.plotly_chart(
-            px.line(
-                df_intra_weekly,
-                x="Date",
-                y="Cumulative Growth (%)",
-                title="Intraday Cumulative Variance",
-                markers=True,
-            ),
-            use_container_width=True,
-        )
-    else:
-        st.warning("Insufficient baseline data.")
-
-# ------------------------------------------
-# TAB 4: MACRO LEDGER (1D)
-# ------------------------------------------
-with tab4:
-    st.subheader("🏛️ Macro Portfolio Command Center")
-
-    try:
-        w_1d = load_wallet_metrics("1d")
-        seed_capital = w_1d["seed_capital"]
-        realized_pnl = w_1d["realized_pnl"]
-        invested_capital = w_1d["invested_capital"]
-        unrealized_pnl = w_1d["unrealized_pnl"]
-
-        current_equity = seed_capital + realized_pnl + unrealized_pnl
-        available_cash = (seed_capital + realized_pnl) - invested_capital
-        total_growth_pct = (
-            ((current_equity - seed_capital) / seed_capital) * 100 if seed_capital > 0 else 0.0
-        )
-
-        st.markdown(
-            "<style>.big-font {font-size:30px !important; font-weight: bold; color: #E0E0E0;}</style>",
-            unsafe_allow_html=True,
-        )
-
-        dash_c1, dash_c2, dash_c3, dash_c4, dash_c5 = st.columns(5)
-        dash_c1.metric(
-            label="💰 Total Macro Equity",
-            value=f"₹{current_equity:,.2f}",
-            delta=f"{total_growth_pct:.2f}% Net Return",
-        )
-        dash_c2.metric(label="💵 Available Cash", value=f"₹{available_cash:,.2f}")
-        dash_c3.metric(label="🔒 Invested Capital", value=f"₹{invested_capital:,.2f}")
-        dash_c4.metric(
-            label="📈 Live Unrealized PNL",
-            value=f"₹{unrealized_pnl:,.2f}",
-            delta="Fluctuating",
-            delta_color="off",
-        )
-        dash_c5.metric(
-            label="💸 Net Realized Profit",
-            value=f"₹{realized_pnl:,.2f}",
-            help=(
-                "Total harvested profit with 0.25% brokerage, taxes, "
-                "and slippage already deducted."
-            ),
-        )
-        st.divider()
-
-        with st.expander("🏦 Manage Portfolio Capital"):
-            col_a, col_b = st.columns([3, 1])
-            with col_a:
-                new_capital = st.number_input(
-                    "Update Total Seed Capital (₹)",
-                    min_value=10000,
-                    value=int(seed_capital),
-                    step=10000,
-                )
-            with col_b:
-                st.write("")
-                st.write("")
-                if st.button("Inject Capital"):
-                    try:
-                        upsert_system_config("STARTING_MACRO_CAPITAL", str(new_capital))
-                        st.success(f"✅ Capital successfully updated to ₹{new_capital:,.2f}")
-                        st.cache_data.clear()
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Failed to inject capital: {e}")
-
-    except Exception as e:
-        st.warning(f"Failed to load Portfolio Metrics: {e}")
-
-    df_macro_portfolio = load_active_portfolio("1d")
-    if not df_macro_portfolio.empty:
-        st.dataframe(
-            df_macro_portfolio.style.map(
-                lambda val: (
-                    f"color: {'#26A69A' if val > 0 else '#EF5350' if val < 0 else 'gray'}; "
-                    "font-weight: bold;"
-                ),
-                subset=["Unrealized PNL (%)"],
-            ),
-            use_container_width=True,
-            hide_index=True,
             column_config={
-                "Invested Amount": st.column_config.NumberColumn("Invested Amount", format="₹%.2f"),
-                "Avg Entry Price": st.column_config.NumberColumn("Avg Entry Price", format="₹%.2f"),
-                "Current Price": st.column_config.NumberColumn("Current Price", format="₹%.2f"),
+                "run_id": "Run ID",
+                "job_name": "Job",
+                "timeframe": "TF",
+                "status": "Status",
+                "started_ist": "Started (IST)",
+                "duration_s": st.column_config.NumberColumn("Sec", format="%.1f"),
+                "rows_read": "Rows Read",
+                "rows_written": "Rows Written",
+                "dq_count": "DQ Alerts",
+                "error_message": "Error",
             },
         )
-    else:
-        st.info("No active open macro positions.")
-    st.divider()
 
-    st.subheader("📅 Historical Macro Performance")
-    lookback_label = st.radio(
-        "Select Lookback Period:",
-        ["Last 7 Days", "Last 30 Days"],
-        horizontal=True,
-    )
-    days_lookback = 7 if "7" in lookback_label else 30
-    df_macro_history = fetch_macro_trade_lifecycle("1d", days_lookback)
+        with st.expander("Inspect DQ Quarantine & Warning Payloads"):
+            flagged = r_view[r_view["dq_count"] > 0]
+            if flagged.empty:
+                st.caption("No DQ warnings recorded in the recent run window.")
+            else:
+                for idx, row in flagged.head(10).iterrows():
+                    st.caption(
+                        f"Run #{row['run_id']} · {row['job_name']} · {row['started_ist']} IST"
+                    )
+                    st.json(warning_lists.loc[idx])
 
-    if not df_macro_history.empty:
-        st.dataframe(df_macro_history, use_container_width=True, hide_index=True)
-    else:
-        st.info("No systemic macro shifts or settled trades detected.")
-    st.divider()
+    st.markdown('<hr class="oracle-divider">', unsafe_allow_html=True)
+    st.markdown('<div class="oracle-section-label">Admin Controls</div>', True)
 
-    df_macro_curve = load_period_performance("1d", days_lookback)
-    if not df_macro_curve.empty:
-        df_macro_curve["Structural Growth (%)"] = df_macro_curve["Daily PNL (%)"].cumsum()
-        st.plotly_chart(
-            px.area(
-                df_macro_curve,
-                x="Date",
-                y="Structural Growth (%)",
-                title="Macro Framework Long-Term Equity Curve",
-            ),
-            use_container_width=True,
-        )
-    else:
+    configured_code = _get_admin_passcode()
+    if not configured_code:
         st.info(
-            "📈 Equity Curve Standby: No settled 1D macro trades closed within this lookback window."
+            "Write controls are locked in read-only mode. Set `ADMIN_PASSCODE` in Streamlit "
+            "Secrets (or environment variables) to enable router, capital, and broker actions."
         )
-
-# ------------------------------------------
-# TAB 5: ETF SNIPER RADAR
-# ------------------------------------------
-with tab5:
-    st.subheader("🎯 Institutional ETF Sniper Radar")
-    etf_df = load_etf_sniper_radar()
-    if not etf_df.empty:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Total ETF Locks", len(etf_df))
-        c2.metric(
-            "Intraday Snipes",
-            len(etf_df[etf_df["Signal Type"].str.contains("INTRADAY", na=False)]),
-        )
-        c3.metric(
-            "Macro Bull Locks",
-            len(etf_df[etf_df["Signal Type"].str.contains("LONG_TERM", na=False)]),
-        )
-        st.divider()
-        st.dataframe(
-            etf_df.style.map(
-                lambda val: (
-                    "background-color: rgba(255, 215, 0, 0.2); color: #ffd700; font-weight: bold;"
-                    if "SELL_HARVEST" in str(val).upper()
-                    else "background-color: rgba(255, 100, 100, 0.2); color: #ff0000; font-weight: bold;"
-                    if "SELL_EVAC" in str(val).upper()
-                    else "background-color: rgba(255, 75, 75, 0.2); color: #ff4b4b; font-weight: bold;"
-                    if "INTRADAY" in str(val).upper()
-                    else "background-color: rgba(9, 171, 59, 0.2); color: #09ab3b; font-weight: bold;"
-                    if "LONG_TERM" in str(val).upper()
-                    else ""
-                ),
-                subset=["Signal Type"],
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
-        if st.button("🔄 Force Radar Sweep"):
-            st.cache_data.clear()
-            st.rerun()
     else:
-        st.info("🛡️ ETF Radar Clear.")
+        entered = st.text_input("Admin passcode", type="password", key="admin_pass_input")
+        is_authed = bool(entered) and hmac.compare_digest(entered, configured_code)
+        if entered and not is_authed:
+            st.error("Passcode did not match.")
+        elif is_authed:
+            adm_left, adm_right = st.columns(2)
+            with adm_left:
+                current_src = cfg_map.get("ACTIVE_DATA_SOURCE", "YAHOO")
+                if current_src not in ("YAHOO", "FYERS"):
+                    current_src = "YAHOO"
+                new_src = st.radio(
+                    "Active Bronze Data Source",
+                    ["YAHOO", "FYERS"],
+                    index=0 if current_src == "YAHOO" else 1,
+                    horizontal=True,
+                )
+                if st.button("Apply Data Source"):
+                    set_active_data_source(get_db_engine(), new_src)
+                    st.cache_data.clear()
+                    st.success(f"ACTIVE_DATA_SOURCE updated to {new_src}.")
+                    st.rerun()
+
+                seed_1d = int(_safe_float(cfg_map.get("STARTING_MACRO_CAPITAL"), 100000.0))
+                seed_15m = int(_safe_float(cfg_map.get("STARTING_INTRADAY_CAPITAL"), 50000.0))
+                upd_1d = st.number_input(
+                    "Macro Seed Capital (INR)", min_value=10000, value=seed_1d, step=10000
+                )
+                upd_15m = st.number_input(
+                    "Intraday Seed Capital (INR)", min_value=10000, value=seed_15m, step=10000
+                )
+                if st.button("Update Seed Capital"):
+                    upsert_system_config("STARTING_MACRO_CAPITAL", str(int(upd_1d)))
+                    upsert_system_config("STARTING_INTRADAY_CAPITAL", str(int(upd_15m)))
+                    st.cache_data.clear()
+                    st.success("Seed capital values saved.")
+                    st.rerun()
+
+            with adm_right:
+                st.caption("Fyers Daily Token Forge (copy token into GitHub Secret; never DB)")
+                f_id = st.text_input("App ID (client_id)").strip()
+                f_sec = st.text_input("Secret Key", type="password").strip()
+                if f_id and f_sec:
+                    try:
+                        from fyers_apiv3 import fyersModel
+
+                        session = fyersModel.SessionModel(
+                            client_id=f_id,
+                            secret_key=f_sec,
+                            redirect_uri="https://127.0.0.1",
+                            response_type="code",
+                            grant_type="authorization_code",
+                        )
+                        st.markdown(f"[1. Open Fyers Login]({session.generate_authcode()})")
+                        auth_code = st.text_input("2. Paste Auth Code").strip()
+                        if st.button("3. Generate Token") and auth_code:
+                            session.set_token(auth_code)
+                            resp = session.generate_token()
+                            if "access_token" in resp:
+                                set_active_data_source(get_db_engine(), "FYERS")
+                                st.success("Token generated; router set to FYERS.")
+                                st.caption("Save as GitHub Secret `FYERS_ACCESS_TOKEN`:")
+                                st.code(resp["access_token"], language="text")
+                            else:
+                                st.error(f"Auth failed: {resp}")
+                    except ImportError:
+                        st.warning("`fyers-apiv3` is not installed in this runtime.")
