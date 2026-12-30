@@ -14,3 +14,9 @@ Requires-Dist: yfinance>=0.2.50; extra == "bronze"
 Requires-Dist: requests>=2.31; extra == "bronze"
 Requires-Dist: psycopg2-binary>=2.9; extra == "bronze"
 Requires-Dist: curl-cffi>=0.7; extra == "bronze"
+Provides-Extra: silver
+Requires-Dist: pyspark<4.0,>=3.5; extra == "silver"
+Requires-Dist: pyarrow>=15.0; extra == "silver"
+Requires-Dist: psycopg2-binary>=2.9; extra == "silver"
+Provides-Extra: gold
+Requires-Dist: dbt-postgres<2.0,>=1.8; extra == "gold"
