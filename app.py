@@ -234,26 +234,21 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         --st-gray-background-color: {palette["surface_alt"]};
         --st-gray-text-color: {palette["muted"]};
     }}
-    html,
-    body,
-    .stApp,
-    [data-testid="stAppViewContainer"],
-    [data-testid="stMain"] {{
+    html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
         background-color: var(--bg) !important;
         color: var(--text) !important;
         font-variant-numeric: tabular-nums;
     }}
     header[data-testid="stHeader"],
     [data-testid="stHeader"] {{
-        background-color: var(--bg) !important;
-        background: var(--bg) !important;
-        height: 2.2rem;
+        background-color: transparent !important;
+        background: transparent !important;
     }}
     [data-testid="stSidebar"] {{
         display: none;
     }}
     [data-testid="stMainBlockContainer"] {{
-        padding-top: 1.5rem;
+        padding-top: 3.25rem !important;
         padding-bottom: 2.5rem;
         max-width: 1440px;
     }}
@@ -267,7 +262,7 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     [data-testid="stCaptionContainer"] p {{
         color: var(--muted) !important;
     }}
-    /* Navbar (st.segmented_control) & standard buttons */
+    /* Navbar & standard buttons */
     .st-key-oracle_nav,
     .st-key-oracle_nav > div,
     [data-testid="stSegmentedControl"],
@@ -330,7 +325,7 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         color: #FFFFFF !important;
         fill: #FFFFFF !important;
     }}
-    /* Keep Streamlit top-right toolbar transparent */
+    /* Keep top-right Streamlit toolbar transparent */
     header[data-testid="stHeader"] button,
     [data-testid="stToolbar"] button {{
         background-color: transparent !important;
@@ -342,52 +337,41 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         color: var(--muted) !important;
         fill: var(--muted) !important;
     }}
-    /* Radio buttons (clean hollow ring when unselected) */
+    /* Radio buttons (fixes solid black unselected dot) */
     [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child {{
         background-color: var(--surface) !important;
         border: 2px solid var(--border-strong) !important;
     }}
-    [data-testid="stRadio"]
-    label[data-baseweb="radio"]
-    > div:first-child > div {{
+    [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child > div {{
         background-color: var(--surface) !important;
     }}
-    [data-testid="stRadio"]
-    label[data-baseweb="radio"]:has(input:checked)
-    > div:first-child {{
+    [data-testid="stRadio"] label:has(input:checked) > div:first-child {{
         background-color: var(--accent) !important;
         border-color: var(--accent) !important;
     }}
-    [data-testid="stRadio"]
-    label[data-baseweb="radio"]:has(input:checked)
-    > div:first-child > div {{
+    [data-testid="stRadio"] label:has(input:checked) > div:first-child > div {{
         background-color: #FFFFFF !important;
     }}
     /* Checkboxes (excludes st.toggle) */
-    label[data-baseweb="checkbox"]:not(:has(input[role="switch"]))
-    > span:first-of-type {{
+    label[data-baseweb="checkbox"]:not(:has(input[role="switch"])) > span:first-of-type {{
         background-color: var(--surface) !important;
         border: 1.5px solid var(--border-strong) !important;
     }}
-    label[data-baseweb="checkbox"]:not(:has(input[role="switch"])):has(input:checked)
-    > span:first-of-type {{
+    label[data-baseweb="checkbox"]:has(input:checked):not(:has(input[role="switch"])) > span {{
         background-color: var(--accent) !important;
         border-color: var(--accent) !important;
     }}
     /* Toggle switch */
-    label[data-baseweb="checkbox"]:has(input[role="switch"])
-    > div:first-of-type {{
+    label[data-baseweb="checkbox"]:has(input[role="switch"]) > div:first-of-type {{
         background-color: var(--border-strong) !important;
     }}
-    label[data-baseweb="checkbox"]:has(input[role="switch"]:checked)
-    > div:first-of-type {{
+    label[data-baseweb="checkbox"]:has(input[role="switch"]:checked) > div:first-of-type {{
         background-color: var(--accent) !important;
     }}
-    label[data-baseweb="checkbox"]:has(input[role="switch"])
-    > div:first-of-type > div {{
+    label[data-baseweb="checkbox"]:has(input[role="switch"]) > div:first-of-type > div {{
         background-color: #FFFFFF !important;
     }}
-    /* Selectboxes, text inputs, number inputs & dropdown portals */
+    /* Selectboxes, text inputs, number inputs & dropdown menus */
     [data-testid="stSelectbox"] [data-baseweb="select"] > div,
     [data-testid="stSelectbox"] [data-baseweb="select"] > div > div,
     [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
@@ -406,12 +390,15 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         background-color: var(--surface) !important;
         color: var(--text) !important;
         -webkit-text-fill-color: var(--text) !important;
+        box-shadow: none !important;
     }}
-    [data-testid="stSelectbox"] [data-baseweb="select"] > div,
-    [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
-    [data-testid="stTextInput"] [data-baseweb="input"],
-    [data-testid="stNumberInput"] [data-baseweb="input"] {{
+    [data-baseweb="select"] > div,
+    [data-baseweb="input"] {{
         border: 1px solid var(--border) !important;
+        border-color: var(--border) !important;
+    }}
+    [data-baseweb="base-input"] {{
+        border: none !important;
     }}
     [data-baseweb="select"] span,
     [data-baseweb="select"] div,
@@ -682,7 +669,11 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
     }}
     </style>
     """
-    st.markdown(css, unsafe_allow_html=True)
+    if hasattr(st, "html"):
+        st.html(css)
+    else:
+        st.markdown(css, unsafe_allow_html=True)
+
 
 
 
