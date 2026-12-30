@@ -1,0 +1,25 @@
+dbt_oracle:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('NEON_HOST') }}"
+      user: "{{ env_var('NEON_USER', 'neondb_owner') }}"
+      password: "{{ env_var('NEON_PASSWORD') }}"
+      port: "{{ env_var('NEON_PORT', '5432') | as_number }}"
+      dbname: "{{ env_var('NEON_DB', 'neondb') }}"
+      schema: gold
+      threads: 4
+      sslmode: require
+      keepalives_idle: 0
+    prod:
+      type: postgres
+      host: "{{ env_var('NEON_HOST') }}"
+      user: "{{ env_var('NEON_USER', 'neondb_owner') }}"
+      password: "{{ env_var('NEON_PASSWORD') }}"
+      port: "{{ env_var('NEON_PORT', '5432') | as_number }}"
+      dbname: "{{ env_var('NEON_DB', 'neondb') }}"
+      schema: gold
+      threads: 4
+      sslmode: require
+      keepalives_idle: 0

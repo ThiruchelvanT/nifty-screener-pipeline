@@ -1,0 +1,40 @@
+version: 2
+
+models:
+  - name: gold_screener_latest
+    description: "One row per NSE ticker with 1D macro indicators, optional 15m context, and Omni-Matrix score."
+    columns:
+      - name: ticker
+        data_tests: [not_null, unique]
+      - name: buy_long_term_score
+        data_tests: [not_null]
+      - name: action_tag
+        data_tests: [not_null]
+
+  - name: gold_intraday_radar
+    description: "One row per NSE ticker with trailing 4-bar 15m pullback triggers and Sniper score."
+    columns:
+      - name: ticker
+        data_tests: [not_null, unique]
+      - name: buy_intraday_score
+        data_tests: [not_null]
+      - name: radar_status
+        data_tests: [not_null]
+
+  - name: gold_active_portfolio
+    description: "Live mark-to-market snapshot of all OPEN positions across 1d and 15m wallets."
+    columns:
+      - name: trade_id
+        data_tests: [not_null, unique]
+      - name: mark_price
+        data_tests: [not_null]
+
+  - name: gold_daily_pnl_curve
+    description: "Daily realized PnL, win rate, and cumulative equity curve per wallet (IST date)."
+    columns:
+      - name: trade_date_ist
+        data_tests: [not_null]
+      - name: strategy_timeframe
+        data_tests: [not_null]
+      - name: ending_equity
+        data_tests: [not_null]

@@ -1,0 +1,61 @@
+version: 2
+
+sources:
+  - name: bronze
+    schema: bronze
+    description: "Raw vendor-aligned OHLCV candles ingested by pipelines/bronze."
+    tables:
+      - name: raw_ohlcv
+        loaded_at_field: ingested_at
+        freshness:
+          warn_after: {count: 24, period: hour}
+          error_after: {count: 96, period: hour}
+
+  - name: silver
+    schema: silver
+    description: "TradingView-parity technical indicators computed by PySpark (1D) and Lambda (15m)."
+    tables:
+      - name: indicators_1d
+        columns:
+          - name: ticker
+            data_tests: [not_null]
+          - name: candle_ts
+            data_tests: [not_null]
+          - name: close
+            data_tests: [not_null]
+      - name: indicators_15m
+        columns:
+          - name: ticker
+            data_tests: [not_null]
+          - name: candle_ts
+            data_tests: [not_null]
+          - name: close
+            data_tests: [not_null]
+
+  - name: gold_raw
+    schema: gold
+    description: "Transactional and append-only tables written directly by AWS Lambda."
+    tables:
+      - name: trade_ledger
+        columns:
+          - name: trade_id
+            data_tests: [not_null, unique]
+          - name: ticker
+            data_tests: [not_null]
+      - name: market_breadth_history
+        columns:
+          - name: snapshot_ts
+            data_tests: [not_null, unique]
+
+  - name: ops
+    schema: ops
+    description: "Runtime configuration and pipeline audit tables."
+    tables:
+      - name: system_config
+        columns:
+          - name: key_name
+            data_tests: [not_null, unique]
+      - name: pipeline_runs
+        columns:
+          - name: run_id
+            data_tests: [not_null, unique]

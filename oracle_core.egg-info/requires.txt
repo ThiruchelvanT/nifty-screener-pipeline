@@ -1,0 +1,13 @@
+numpy>=1.26
+pandas>=2.1
+SQLAlchemy<2.1,>=2.0
+
+[bronze]
+yfinance>=0.2.50
+requests>=2.31
+psycopg2-binary>=2.9
+curl-cffi>=0.7
+
+[dev]
+pytest>=8.0
+ruff>=0.8
