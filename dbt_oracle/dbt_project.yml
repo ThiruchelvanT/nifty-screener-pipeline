@@ -1,0 +1,20 @@
+name: "dbt_oracle"
+version: "2.0.0"
+config-version: 2
+
+profile: "dbt_oracle"
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  dbt_oracle:
+    staging:
+      +materialized: ephemeral
+    marts:
+      +materialized: table
