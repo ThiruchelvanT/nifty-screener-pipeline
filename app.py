@@ -978,39 +978,75 @@ def fetch_ohlc_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def fetch_global_macro_pulse() -> dict[str, dict[str, float]]:
-    """Fetches global context tickers concurrently via yfinance."""
+def fetch_global_macro_pulse() -> dict[str, dict[str, float | None]]:
+    """Fetches Indian & global benchmarks via batched yfinance with HTTP JSON fallback."""
     symbols = {
         "NIFTY 50": "^NSEI",
+        "SENSEX": "^BSESN",
         "S&P 500": "^GSPC",
         "USD / INR": "INR=X",
         "WTI Crude": "CL=F",
         "Bitcoin": "BTC-USD",
     }
+    results: dict[str, dict[str, float | None]] = {}
 
-    def _one(item: tuple[str, str]) -> tuple[str, dict[str, float] | None]:
-        label, sym = item
-        try:
-            import yfinance as yf
+    try:
+        import yfinance as yf
 
-            hist = yf.Ticker(sym).history(period="5d")
-            if len(hist) >= 2:
-                prev = float(hist["Close"].iloc[-2])
-                curr = float(hist["Close"].iloc[-1])
-                delta = ((curr - prev) / prev * 100.0) if prev else 0.0
-                return label, {"value": curr, "delta": delta}
-            if len(hist) == 1:
-                return label, {"value": float(hist["Close"].iloc[-1]), "delta": 0.0}
-        except Exception:
-            pass
-        return label, None
+        data = yf.download(
+            tickers=list(symbols.values()),
+            period="5d",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=False,
+        )
+        if data is not None and not data.empty:
+            for label, sym in symbols.items():
+                try:
+                    sub = data[sym] if isinstance(data.columns, pd.MultiIndex) else data
+                    closes = pd.to_numeric(sub["Close"], errors="coerce").dropna()
+                    if len(closes) >= 2:
+                        prev = float(closes.iloc[-2])
+                        curr = float(closes.iloc[-1])
+                        delta = ((curr - prev) / prev * 100.0) if prev else 0.0
+                        results[label] = {"value": curr, "delta": delta}
+                    elif len(closes) == 1:
+                        results[label] = {"value": float(closes.iloc[-1]), "delta": 0.0}
+                except Exception:
+                    continue
+    except Exception:
+        pass
 
-    results: dict[str, dict[str, float]] = {}
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        for label, payload in pool.map(_one, symbols.items()):
-            if payload is not None:
-                results[label] = payload
-    return results
+    missing = {lbl: sym for lbl, sym in symbols.items() if lbl not in results}
+    if missing:
+        import urllib.request
+        from urllib.parse import quote
+
+        headers = {"User-Agent": "Mozilla/5.0"}
+        for label, sym in missing.items():
+            try:
+                url = (
+                    "https://query1.finance.yahoo.com/v8/finance/chart/"
+                    f"{quote(sym)}?range=5d&interval=1d"
+                )
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                meta = payload["chart"]["result"][0]["meta"]
+                curr = meta.get("regularMarketPrice")
+                prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+                if curr is not None:
+                    curr_f = float(curr)
+                    prev_f = float(prev) if prev else curr_f
+                    delta = ((curr_f - prev_f) / prev_f * 100.0) if prev_f else 0.0
+                    results[label] = {"value": curr_f, "delta": delta}
+            except Exception:
+                continue
+
+    return {label: results.get(label, {"value": None, "delta": None}) for label in symbols}
+
 
 
 def compute_wallet_summary(
@@ -1077,14 +1113,23 @@ def _apply_plotly_theme(fig: go.Figure, palette: dict[str, str], height: int = 3
     return fig
 
 
-def _render_macro_strip(macro_data: dict[str, dict[str, float]]) -> None:
+def _render_macro_strip(macro_data: dict[str, dict[str, float | None]]) -> None:
     if not macro_data:
         return
     cards: list[str] = []
     inverse_assets = {"USD / INR", "WTI Crude"}
     for label, stats in macro_data.items():
-        val = stats["value"]
-        delta = stats["delta"]
+        val = stats.get("value")
+        delta = stats.get("delta")
+        if val is None or delta is None:
+            cards.append(
+                f'<div class="oracle-ticker-card">'
+                f'<div class="oracle-ticker-name">{label}</div>'
+                f'<div class="oracle-ticker-val">—</div>'
+                f'<div class="oracle-ticker-delta-flat">Unavailable</div>'
+                f"</div>"
+            )
+            continue
         is_inv = label in inverse_assets
         if abs(delta) < 0.005:
             d_cls = "oracle-ticker-delta-flat"
