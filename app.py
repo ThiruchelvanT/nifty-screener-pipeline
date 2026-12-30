@@ -10,6 +10,7 @@ import datetime
 import hmac
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Final
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -171,6 +172,13 @@ def _format_inr(amount: float) -> str:
     return f"{sign}₹{abs(amount):,.2f}"
 
 
+def _section_label(label: str) -> None:
+    st.markdown(
+        f'<div class="oracle-section-label">{label}</div>',
+        unsafe_allow_html=True,
+    )
+
+
 def _market_status_ist() -> tuple[str, str]:
     now_ist = datetime.datetime.now(IST)
     if now_ist.weekday() >= 5:
@@ -232,8 +240,118 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         padding-bottom: 2.5rem;
         max-width: 1440px;
     }}
-    h1, h2, h3, h4, p, label, span {{
+    [data-testid="stMain"] h1,
+    [data-testid="stMain"] h2,
+    [data-testid="stMain"] h3,
+    [data-testid="stMain"] p,
+    [data-testid="stMain"] label {{
         color: var(--text);
+    }}
+    [data-testid="stCaptionContainer"] p {{
+        color: var(--muted) !important;
+    }}
+    /* Nav pills (st.segmented_control / st.pills) */
+    [data-testid="stSegmentedControl"],
+    [data-testid="stButtonGroup"] {{
+        background-color: transparent !important;
+    }}
+    [data-testid="stSegmentedControl"] button,
+    [data-testid="stButtonGroup"] button {{
+        background-color: var(--surface) !important;
+        color: var(--text) !important;
+        border: 1px solid var(--border) !important;
+    }}
+    [data-testid="stSegmentedControl"] button:hover,
+    [data-testid="stButtonGroup"] button:hover {{
+        background-color: var(--surface-alt) !important;
+        border-color: var(--accent) !important;
+    }}
+    [data-testid="stSegmentedControl"] button[aria-checked="true"],
+    [data-testid="stButtonGroup"] button[aria-checked="true"],
+    button[data-testid="stBaseButton-segmented_controlActive"],
+    button[kind="segmented_controlActive"] {{
+        background-color: var(--accent) !important;
+        border-color: var(--accent) !important;
+        color: #FFFFFF !important;
+    }}
+    [data-testid="stSegmentedControl"] button[aria-checked="true"] *,
+    [data-testid="stButtonGroup"] button[aria-checked="true"] *,
+    button[data-testid="stBaseButton-segmented_controlActive"] *,
+    button[kind="segmented_controlActive"] * {{
+        color: #FFFFFF !important;
+    }}
+    /* Standard & number-input buttons */
+    [data-testid="stButton"] button,
+    button[data-testid="stBaseButton-secondary"],
+    button[data-testid="stNumberInputStepDown"],
+    button[data-testid="stNumberInputStepUp"] {{
+        background-color: var(--surface) !important;
+        color: var(--text) !important;
+        border: 1px solid var(--border) !important;
+    }}
+    [data-testid="stButton"] button:hover,
+    button[data-testid="stBaseButton-secondary"]:hover,
+    button[data-testid="stNumberInputStepDown"]:hover,
+    button[data-testid="stNumberInputStepUp"]:hover {{
+        background-color: var(--surface-alt) !important;
+        border-color: var(--accent) !important;
+    }}
+    [data-testid="stButton"] button *,
+    button[data-testid="stBaseButton-secondary"] *,
+    button[data-testid="stNumberInputStepDown"] svg,
+    button[data-testid="stNumberInputStepUp"] svg {{
+        color: var(--text) !important;
+        fill: var(--text) !important;
+    }}
+    /* Selectboxes, inputs, dropdown menus & multiselect chips */
+    [data-baseweb="select"] > div,
+    [data-baseweb="input"] > div,
+    [data-baseweb="base-input"] {{
+        background-color: var(--surface) !important;
+        border-color: var(--border) !important;
+        color: var(--text) !important;
+    }}
+    [data-baseweb="select"] input,
+    [data-baseweb="base-input"] input {{
+        color: var(--text) !important;
+        -webkit-text-fill-color: var(--text) !important;
+    }}
+    [data-baseweb="select"] svg {{
+        fill: var(--muted) !important;
+    }}
+    [data-baseweb="popover"],
+    [data-baseweb="menu"],
+    ul[role="listbox"] {{
+        background-color: var(--surface) !important;
+        border: 1px solid var(--border) !important;
+    }}
+    [data-baseweb="menu"] li,
+    ul[role="listbox"] li {{
+        background-color: var(--surface) !important;
+        color: var(--text) !important;
+    }}
+    [data-baseweb="menu"] li:hover,
+    ul[role="listbox"] li:hover {{
+        background-color: var(--surface-alt) !important;
+    }}
+    [data-baseweb="tag"] {{
+        background-color: var(--surface-alt) !important;
+        border: 1px solid var(--border) !important;
+        color: var(--text) !important;
+    }}
+    [data-baseweb="tag"] span,
+    [data-baseweb="tag"] svg {{
+        color: var(--text) !important;
+        fill: var(--muted) !important;
+    }}
+    /* Tabs, Metrics, Expanders, Alerts, Code & JSON */
+    [data-testid="stTabs"] button[role="tab"] {{
+        background-color: transparent !important;
+        color: var(--muted) !important;
+    }}
+    [data-testid="stTabs"] button[role="tab"][aria-selected="true"],
+    [data-testid="stTabs"] button[role="tab"][aria-selected="true"] * {{
+        color: var(--accent) !important;
     }}
     [data-testid="stMetric"] {{
         background-color: var(--surface);
@@ -254,10 +372,21 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         font-weight: 600;
         font-variant-numeric: tabular-nums;
     }}
-    [data-testid="stExpander"] {{
-        background-color: var(--surface);
-        border: 1px solid var(--border);
+    [data-testid="stExpander"],
+    [data-testid="stExpander"] summary,
+    [data-testid="stExpander"] details {{
+        background-color: var(--surface) !important;
+        border-color: var(--border) !important;
         border-radius: 10px;
+        color: var(--text) !important;
+    }}
+    [data-testid="stAlert"],
+    [data-testid="stCode"],
+    [data-testid="stJson"] {{
+        background-color: var(--surface) !important;
+        border: 1px solid var(--border) !important;
+        border-radius: 8px;
+        color: var(--text) !important;
     }}
     .oracle-title {{
         font-size: 1.45rem;
@@ -298,25 +427,16 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         font-weight: 600;
     }}
     .dot-pos {{
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background-color: var(--pos);
-        display: inline-block;
+        width: 7px; height: 7px; border-radius: 50%;
+        background-color: var(--pos); display: inline-block;
     }}
     .dot-warn {{
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background-color: var(--warn);
-        display: inline-block;
+        width: 7px; height: 7px; border-radius: 50%;
+        background-color: var(--warn); display: inline-block;
     }}
     .dot-muted {{
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background-color: var(--muted);
-        display: inline-block;
+        width: 7px; height: 7px; border-radius: 50%;
+        background-color: var(--muted); display: inline-block;
     }}
     .oracle-strip-grid {{
         display: grid;
@@ -344,19 +464,13 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
         font-variant-numeric: tabular-nums;
     }}
     .oracle-ticker-delta-pos {{
-        font-size: 0.74rem;
-        font-weight: 600;
-        color: var(--pos);
+        font-size: 0.74rem; font-weight: 600; color: var(--pos);
     }}
     .oracle-ticker-delta-neg {{
-        font-size: 0.74rem;
-        font-weight: 600;
-        color: var(--neg);
+        font-size: 0.74rem; font-weight: 600; color: var(--neg);
     }}
     .oracle-ticker-delta-flat {{
-        font-size: 0.74rem;
-        font-weight: 500;
-        color: var(--muted);
+        font-size: 0.74rem; font-weight: 500; color: var(--muted);
     }}
     .oracle-section-label {{
         font-size: 0.78rem;
@@ -422,9 +536,40 @@ def _inject_theme_css(palette: dict[str, str]) -> None:
 
 
 # ==========================================
-# 2. CACHED DATA LOADERS
+# 2. CACHED DATA LOADERS (LAZY PER PAGE)
 # ==========================================
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_masthead_meta() -> tuple[str, int]:
+    """Lightweight 1-row query for the header status strip."""
+    try:
+        df = run_query("""
+            SELECT
+                (SELECT MAX(data_as_of_ts) FROM gold.gold_screener_latest) AS last_ts,
+                COALESCE(
+                    (
+                        SELECT macro_toxicity_penalty
+                        FROM gold.market_breadth_history
+                        ORDER BY snapshot_ts DESC
+                        LIMIT 1
+                    ),
+                    0
+                ) AS macro_toxicity_penalty
+        """)
+        if df.empty:
+            return "Awaiting data", 0
+        row = df.iloc[0]
+        last_ts = pd.to_datetime(row["last_ts"], utc=True, errors="coerce")
+        ts_str = (
+            last_ts.tz_convert(IST).strftime("%d %b, %I:%M %p IST")
+            if pd.notna(last_ts)
+            else "Awaiting data"
+        )
+        return ts_str, int(_safe_float(row["macro_toxicity_penalty"], 0))
+    except Exception:
+        return "Awaiting data", 0
+
+
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_screener_df() -> pd.DataFrame:
     try:
         return load_screener_latest(get_db_engine())
@@ -432,7 +577,7 @@ def fetch_screener_df() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_radar_df() -> pd.DataFrame:
     try:
         return load_intraday_radar(get_db_engine())
@@ -440,7 +585,7 @@ def fetch_radar_df() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_portfolio_df() -> pd.DataFrame:
     try:
         return load_active_portfolio(get_db_engine())
@@ -448,7 +593,7 @@ def fetch_portfolio_df() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_pnl_curve_df() -> pd.DataFrame:
     try:
         return load_daily_pnl_curve(get_db_engine())
@@ -456,7 +601,7 @@ def fetch_pnl_curve_df() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_closed_trades_df(limit: int = 500) -> pd.DataFrame:
     try:
         return load_closed_trade_history(get_db_engine(), limit=limit)
@@ -464,7 +609,7 @@ def fetch_closed_trades_df(limit: int = 500) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=180)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_breadth_df(days: int = 30) -> pd.DataFrame:
     try:
         return load_market_breadth_history(get_db_engine(), days=days)
@@ -472,7 +617,7 @@ def fetch_breadth_df(days: int = 30) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_pipeline_health_df(limit: int = 40) -> pd.DataFrame:
     try:
         return load_pipeline_health(get_db_engine(), limit=limit)
@@ -480,7 +625,7 @@ def fetch_pipeline_health_df(limit: int = 40) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_system_config_map() -> dict[str, str]:
     try:
         df = run_query("SELECT key_name, key_value FROM ops.system_config")
@@ -491,7 +636,7 @@ def fetch_system_config_map() -> dict[str, str]:
         return {}
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_today_orders_df() -> pd.DataFrame:
     try:
         return run_query("""
@@ -522,7 +667,7 @@ def fetch_today_orders_df() -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_ohlc_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
     """Joins Bronze OHLC bars with Silver indicators for chart drilldowns."""
     try:
@@ -623,9 +768,9 @@ def fetch_ohlc_silver_history(ticker: str, timeframe: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_global_macro_pulse() -> dict[str, dict[str, float]]:
-    """Fetches global context tickers via yfinance with graceful failure."""
+    """Fetches global context tickers concurrently via yfinance."""
     symbols = {
         "NIFTY 50": "^NSEI",
         "S&P 500": "^GSPC",
@@ -633,21 +778,29 @@ def fetch_global_macro_pulse() -> dict[str, dict[str, float]]:
         "WTI Crude": "CL=F",
         "Bitcoin": "BTC-USD",
     }
-    results: dict[str, dict[str, float]] = {}
-    try:
-        import yfinance as yf
 
-        for label, sym in symbols.items():
+    def _one(item: tuple[str, str]) -> tuple[str, dict[str, float] | None]:
+        label, sym = item
+        try:
+            import yfinance as yf
+
             hist = yf.Ticker(sym).history(period="5d")
             if len(hist) >= 2:
                 prev = float(hist["Close"].iloc[-2])
                 curr = float(hist["Close"].iloc[-1])
                 delta = ((curr - prev) / prev * 100.0) if prev else 0.0
-                results[label] = {"value": curr, "delta": delta}
-            elif len(hist) == 1:
-                results[label] = {"value": float(hist["Close"].iloc[-1]), "delta": 0.0}
-    except Exception:
-        return {}
+                return label, {"value": curr, "delta": delta}
+            if len(hist) == 1:
+                return label, {"value": float(hist["Close"].iloc[-1]), "delta": 0.0}
+        except Exception:
+            pass
+        return label, None
+
+    results: dict[str, dict[str, float]] = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for label, payload in pool.map(_one, symbols.items()):
+            if payload is not None:
+                results[label] = payload
     return results
 
 
@@ -752,24 +905,7 @@ if "active_page" not in st.session_state:
 active_palette = THEMES["light"] if st.session_state["light_mode"] else THEMES["dark"]
 _inject_theme_css(active_palette)
 
-# Load shared light-weight datasets once per rerun
-screener_df = fetch_screener_df()
-radar_df = fetch_radar_df()
-portfolio_df = fetch_portfolio_df()
-breadth_df = fetch_breadth_df(days=30)
-closed_df = fetch_closed_trades_df(limit=500)
-cfg_map = fetch_system_config_map()
-
-# Derive latest IST timestamp & macro shield penalty
-last_ts_str = "Awaiting data"
-if not screener_df.empty and "data_as_of_ts" in screener_df.columns:
-    max_ts = pd.to_datetime(screener_df["data_as_of_ts"], utc=True).max()
-    if pd.notna(max_ts):
-        last_ts_str = max_ts.tz_convert(IST).strftime("%d %b, %I:%M %p IST")
-
-macro_penalty = 0
-if not breadth_df.empty and "macro_toxicity_penalty" in breadth_df.columns:
-    macro_penalty = int(_safe_float(breadth_df["macro_toxicity_penalty"].iloc[-1], 0))
+last_ts_str, macro_penalty = fetch_masthead_meta()
 
 mkt_label, _ = _market_status_ist()
 mkt_dot = "dot-pos" if mkt_label == "NSE OPEN" else "dot-muted"
@@ -830,6 +966,13 @@ page = st.session_state["active_page"]
 # 4. PAGE: OVERVIEW
 # ==========================================
 if page == "Overview":
+    screener_df = fetch_screener_df()
+    radar_df = fetch_radar_df()
+    portfolio_df = fetch_portfolio_df()
+    breadth_df = fetch_breadth_df(days=30)
+    closed_df = fetch_closed_trades_df(limit=500)
+    cfg_map = fetch_system_config_map()
+
     _render_macro_strip(fetch_global_macro_pulse())
 
     combined = compute_wallet_summary(cfg_map, closed_df, portfolio_df, scope="all")
@@ -870,7 +1013,7 @@ if page == "Overview":
 
     chart_col, breadth_col = st.columns([1.45, 1.0])
     with chart_col:
-        st.markdown('<div class="oracle-section-label">Cumulative Return Curve</div>', True)
+        _section_label("Cumulative Return Curve")
         pnl_curve_df = fetch_pnl_curve_df()
         if not pnl_curve_df.empty:
             curve = pnl_curve_df.copy()
@@ -900,7 +1043,7 @@ if page == "Overview":
             st.info("No closed trades recorded yet. Cumulative return curve starts on first exit.")
 
     with breadth_col:
-        st.markdown('<div class="oracle-section-label">Market Breadth (30D)</div>', True)
+        _section_label("Market Breadth (30D)")
         if not breadth_df.empty:
             b_plot = breadth_df.copy()
             b_plot["ts_ist"] = (
@@ -933,7 +1076,6 @@ if page == "Overview":
 
     st.markdown('<hr class="oracle-divider">', unsafe_allow_html=True)
 
-    # Benchmark readout using NIFTYBEES.NS (replaces hardcoded RELIANCE.NS proxy)
     bench_row = (
         screener_df[screener_df["ticker"] == BENCHMARK_TICKER]
         if not screener_df.empty
@@ -950,7 +1092,7 @@ if page == "Overview":
 
     left_tbl, right_tbl = st.columns(2)
     with left_tbl:
-        st.markdown('<div class="oracle-section-label">Top Macro Setups (1D)</div>', True)
+        _section_label("Top Macro Setups (1D)")
         if not screener_df.empty:
             top_m = screener_df.head(8)[
                 ["ticker", "ltp", "buy_long_term_score", "action_tag", "rsi_14_1d"]
@@ -973,7 +1115,7 @@ if page == "Overview":
             st.info("gold.gold_screener_latest is currently empty.")
 
     with right_tbl:
-        st.markdown('<div class="oracle-section-label">Top Intraday Setups (15m)</div>', True)
+        _section_label("Top Intraday Setups (15m)")
         if not radar_df.empty:
             top_i = radar_df.head(8)[
                 ["ticker", "ltp", "buy_intraday_score", "radar_status", "pct_from_vwap"]
@@ -1000,7 +1142,7 @@ if page == "Overview":
 # 5. PAGE: SCREENER (UNIFIED EQUITIES + ETFs)
 # ==========================================
 elif page == "Screener":
-    st.markdown('<div class="oracle-section-label">Signal Screener</div>', True)
+    _section_label("Signal Screener")
 
     f1, f2, f3, f4 = st.columns([1.4, 1.2, 1.4, 2.0])
     with f1:
@@ -1018,7 +1160,7 @@ elif page == "Screener":
         )
 
     is_macro = strategy == "Macro (1D)"
-    base_df = screener_df.copy() if is_macro else radar_df.copy()
+    base_df = fetch_screener_df().copy() if is_macro else fetch_radar_df().copy()
     status_col = "action_tag" if is_macro else "radar_status"
     score_col = "buy_long_term_score" if is_macro else "buy_intraday_score"
 
@@ -1033,11 +1175,15 @@ elif page == "Screener":
             label_visibility="collapsed",
         )
     with f4:
-        search = st.text_input(
-            "Search ticker",
-            placeholder="Filter symbol (e.g. TCS, NIFTYBEES)...",
-            label_visibility="collapsed",
-        ).strip().upper()
+        search = (
+            st.text_input(
+                "Search ticker",
+                placeholder="Filter symbol (e.g. TCS, NIFTYBEES)...",
+                label_visibility="collapsed",
+            )
+            .strip()
+            .upper()
+        )
 
     if base_df.empty:
         st.info("No rows available in the selected Gold mart yet. Run the pipeline to hydrate.")
@@ -1129,6 +1275,11 @@ elif page == "Screener":
 # 6. PAGE: CHARTS (DYNAMIC PANES + SCORE BREAKDOWN)
 # ==========================================
 elif page == "Charts":
+    screener_df = fetch_screener_df()
+    radar_df = pd.DataFrame()
+    if screener_df.empty:
+        radar_df = fetch_radar_df()
+
     all_tickers = (
         sorted(screener_df["ticker"].dropna().unique().tolist())
         if not screener_df.empty
@@ -1142,7 +1293,10 @@ elif page == "Charts":
         st.info("No tickers available yet. Run Bronze, Silver, and dbt models first.")
     else:
         default_idx = all_tickers.index(BENCHMARK_TICKER) if BENCHMARK_TICKER in all_tickers else 0
-        c_tkr, c_tf, c_panes, c_vwap = st.columns([2.0, 1.5, 3.5, 1.0], vertical_alignment="bottom")
+        c_tkr, c_tf, c_panes, c_vwap = st.columns(
+            [2.0, 1.5, 3.5, 1.0],
+            vertical_alignment="bottom",
+        )
         with c_tkr:
             selected_ticker = st.selectbox("Instrument", all_tickers, index=default_idx)
         with c_tf:
@@ -1159,6 +1313,9 @@ elif page == "Charts":
             )
         with c_vwap:
             show_vwap = st.checkbox("VWAP", value=(tf != "1d"), disabled=(tf == "1d"))
+
+        if tf != "1d" and radar_df.empty:
+            radar_df = fetch_radar_df()
 
         # Inline Omni-Matrix score breakdown
         pills: list[str] = []
@@ -1303,8 +1460,12 @@ elif page == "Charts":
                         row=idx,
                         col=1,
                     )
-                    fig.add_hline(y=70, line_dash="dot", line_color=active_palette["neg"], row=idx)
-                    fig.add_hline(y=30, line_dash="dot", line_color=active_palette["pos"], row=idx)
+                    fig.add_hline(
+                        y=70, line_dash="dot", line_color=active_palette["neg"], row=idx
+                    )
+                    fig.add_hline(
+                        y=30, line_dash="dot", line_color=active_palette["pos"], row=idx
+                    )
                 elif pane_name == "RSI (2)":
                     fig.add_trace(
                         go.Scatter(
@@ -1316,7 +1477,9 @@ elif page == "Charts":
                         row=idx,
                         col=1,
                     )
-                    fig.add_hline(y=15, line_dash="dot", line_color=active_palette["pos"], row=idx)
+                    fig.add_hline(
+                        y=15, line_dash="dot", line_color=active_palette["pos"], row=idx
+                    )
                 elif pane_name == "StochRSI":
                     fig.add_trace(
                         go.Scatter(
@@ -1381,7 +1544,11 @@ elif page == "Charts":
 # 7. PAGE: PORTFOLIO (MERGED 1D + 15m)
 # ==========================================
 elif page == "Portfolio":
-    st.markdown('<div class="oracle-section-label">Portfolio & Execution Ledger</div>', True)
+    portfolio_df = fetch_portfolio_df()
+    closed_df = fetch_closed_trades_df(limit=500)
+    cfg_map = fetch_system_config_map()
+
+    _section_label("Portfolio & Execution Ledger")
     p_left, p_right = st.columns([2.2, 1.5])
     with p_left:
         scope_label = st.radio(
@@ -1462,7 +1629,9 @@ elif page == "Portfolio":
                         "allocated_capital": st.column_config.NumberColumn(
                             "Allocated", format="₹%.2f"
                         ),
-                        "unrealized_pnl": st.column_config.NumberColumn("Unrl P&L", format="₹%.2f"),
+                        "unrealized_pnl": st.column_config.NumberColumn(
+                            "Unrl P&L", format="₹%.2f"
+                        ),
                         "unrealized_pnl_pct": st.column_config.NumberColumn(
                             "Unrl %", format="%.2f%%"
                         ),
@@ -1605,7 +1774,7 @@ elif page == "Portfolio":
 # 8. PAGE: SYSTEM (PIPELINE HEALTH + GATED ADMIN)
 # ==========================================
 elif page == "System":
-    st.markdown('<div class="oracle-section-label">Lakehouse Architecture</div>', True)
+    _section_label("Lakehouse Architecture")
     st.markdown(
         '<div class="oracle-arch-row">'
         '<div class="oracle-arch-card">'
@@ -1661,7 +1830,7 @@ elif page == "System":
         r_view["duration_s"] = (finished_utc - started_utc).dt.total_seconds().round(1)
         r_view["dq_count"] = warning_lists.apply(len)
 
-        st.markdown('<div class="oracle-section-label">Recent Pipeline Runs</div>', True)
+        _section_label("Recent Pipeline Runs")
         st.dataframe(
             r_view[
                 [
@@ -1705,7 +1874,7 @@ elif page == "System":
                     st.json(warning_lists.loc[idx])
 
     st.markdown('<hr class="oracle-divider">', unsafe_allow_html=True)
-    st.markdown('<div class="oracle-section-label">Admin Controls</div>', True)
+    _section_label("Admin Controls")
 
     configured_code = _get_admin_passcode()
     if not configured_code:
@@ -1719,6 +1888,7 @@ elif page == "System":
         if entered and not is_authed:
             st.error("Passcode did not match.")
         elif is_authed:
+            cfg_map = fetch_system_config_map()
             adm_left, adm_right = st.columns(2)
             with adm_left:
                 current_src = cfg_map.get("ACTIVE_DATA_SOURCE", "YAHOO")
