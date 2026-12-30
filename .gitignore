@@ -1,5 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.env
+.build/
+dist/
+jars/
 dbt_oracle/target/
 dbt_oracle/dbt_packages/
 dbt_oracle/logs/
 dbt_oracle/.user.yml
-

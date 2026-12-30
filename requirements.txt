@@ -1,0 +1,5 @@
+-e .
+streamlit>=1.38
+plotly>=5.22
+psycopg2-binary>=2.9
+yfinance>=0.2.50
