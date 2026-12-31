@@ -1,0 +1,63 @@
+name: Intraday Pipeline (Bronze 15m → Sniper Trigger → Gold Radar)
+
+on:
+  schedule:
+    # IST = UTC + 5:30 | Offset +2m after candle close (:15/:30/:45/:00 IST)
+    - cron: "47 3 * * 1-5"          # 09:17 IST
+    - cron: "2,17,32,47 4-9 * * 1-5" # 09:32 IST through 15:17 IST
+    - cron: "2,17 10 * * 1-5"       # 15:32 IST & 15:47 IST (final bar flush)
+  workflow_dispatch: {}
+
+concurrency:
+  group: intraday-pipeline-prod
+  cancel-in-progress: false
+
+jobs:
+  intraday-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NEON_HOST: ${{ secrets.NEON_HOST }}
+      NEON_USER: ${{ secrets.NEON_USER }}
+      NEON_PASSWORD: ${{ secrets.NEON_PASSWORD }}
+      NEON_DB: ${{ secrets.NEON_DB }}
+      NEON_PORT: ${{ secrets.NEON_PORT }}
+      FYERS_CLIENT_ID: ${{ secrets.FYERS_CLIENT_ID }}
+      FYERS_ACCESS_TOKEN: ${{ secrets.FYERS_ACCESS_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Bronze & Gold dependencies
+        run: pip install -e ".[bronze,gold]"
+
+      - name: Step 1 — Bronze 15m Intraday Ingestion
+        run: python -m pipelines.bronze.run_bronze --mode 15m
+
+      - name: Step 2 — Invoke AWS Lambda Sniper (if AWS credentials configured)
+        if: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.LAMBDA_FUNCTION_NAME != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION || 'ap-south-1' }}
+          LAMBDA_FUNCTION_NAME: ${{ secrets.LAMBDA_FUNCTION_NAME }}
+        run: |
+          aws lambda invoke \
+            --function-name "$LAMBDA_FUNCTION_NAME" \
+            --payload '{}' \
+            --cli-binary-format raw-in-base64-out \
+            lambda_response.json
+          cat lambda_response.json
+
+      - name: Step 3 — Refresh Intraday Gold Marts
+        working-directory: dbt_oracle
+        run: |
+          dbt build --profiles-dir . --target prod \
+            --select gold_intraday_radar gold_active_portfolio

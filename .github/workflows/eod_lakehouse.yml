@@ -1,0 +1,71 @@
+name: EOD Lakehouse DAG (Bronze 1D → Silver Spark → Gold dbt)
+
+on:
+  schedule:
+    # 11:00 UTC = 16:30 IST (Mon–Fri, post NSE close)
+    - cron: "0 11 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "PySpark 1D lookback window in calendar days"
+        required: false
+        default: "420"
+
+concurrency:
+  group: eod-lakehouse-prod
+  cancel-in-progress: false
+
+jobs:
+  eod-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      NEON_HOST: ${{ secrets.NEON_HOST }}
+      NEON_USER: ${{ secrets.NEON_USER }}
+      NEON_PASSWORD: ${{ secrets.NEON_PASSWORD }}
+      NEON_DB: ${{ secrets.NEON_DB }}
+      NEON_PORT: ${{ secrets.NEON_PORT }}
+      FYERS_CLIENT_ID: ${{ secrets.FYERS_CLIENT_ID }}
+      FYERS_ACCESS_TOKEN: ${{ secrets.FYERS_ACCESS_TOKEN }}
+      POSTGRES_JDBC_JAR: ${{ github.workspace }}/jars/postgresql-42.7.15.jar
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Java 17 (for PySpark)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Bronze, Silver & Gold dependencies
+        run: pip install -e ".[bronze,silver,gold]"
+
+      - name: Download PostgreSQL JDBC driver (42.7.15)
+        run: |
+          mkdir -p jars
+          curl -fsSL \
+            https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.jar \
+            -o "$POSTGRES_JDBC_JAR"
+
+      - name: Step 1 — Bronze 1D NSE Equity & ETF Ingestion
+        run: python -m pipelines.bronze.run_bronze --mode 1d
+
+      - name: Step 2 — Bronze Global Macro Shield Indices (DXY, Crude, USD/INR)
+        run: python -m pipelines.bronze.run_bronze --mode macro_index
+
+      - name: Step 3 — Silver 1D PySpark Macro Engine
+        run: |
+          LOOKBACK="${{ inputs.lookback_days || '420' }}"
+          python -m pipelines.silver.eod_macro_spark --lookback-days "$LOOKBACK"
+
+      - name: Step 4 — Gold Layer dbt Build & Data Quality Tests
+        working-directory: dbt_oracle
+        run: dbt build --profiles-dir . --target prod
