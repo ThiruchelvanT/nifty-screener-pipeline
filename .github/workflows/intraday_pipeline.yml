@@ -42,19 +42,23 @@ jobs:
         run: python -m pipelines.bronze.run_bronze --mode 15m
 
       - name: Step 2 — Invoke AWS Lambda Sniper (if AWS credentials configured)
-        if: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.LAMBDA_FUNCTION_NAME != '' }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION || 'ap-south-1' }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION || 'us-east-1' }}
           LAMBDA_FUNCTION_NAME: ${{ secrets.LAMBDA_FUNCTION_NAME }}
         run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$LAMBDA_FUNCTION_NAME" ]; then
+            echo "Skipping Lambda invoke: AWS_ACCESS_KEY_ID or LAMBDA_FUNCTION_NAME not set."
+            exit 0
+          fi
           aws lambda invoke \
             --function-name "$LAMBDA_FUNCTION_NAME" \
             --payload '{}' \
             --cli-binary-format raw-in-base64-out \
             lambda_response.json
           cat lambda_response.json
+          echo ""
 
       - name: Step 3 — Refresh Intraday Gold Marts
         working-directory: dbt_oracle
